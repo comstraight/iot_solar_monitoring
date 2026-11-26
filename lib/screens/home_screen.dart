@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -216,8 +217,18 @@ class _HomeScreenState extends State<HomeScreen> {
   // Cached Telemetry Stream Instance (system_status/current document)
   late final Stream<SystemDocumentSnapshot> _telemetryStream;
 
-  // Active subscription for aggregated time-range totals
-  StreamSubscription<SystemDocumentSnapshot>? _analyticsSubscription;
+  // Active subscriptions for aggregated time-range totals across candidate targets
+  final List<StreamSubscription<SystemDocumentSnapshot>>
+  _analyticsSubscriptions = [];
+  String _lastAnalyticsSignature = '';
+
+  // Active subscriptions for persistent custom panel names from devices collection
+  final List<StreamSubscription<SystemDocumentSnapshot>>
+  _deviceNameSubscriptions = [];
+  String _lastDeviceNamesSignature = '';
+  Map<String, String> _devicePanelNames = {};
+  Map<String, String> _sitePanelNames = {};
+  final Map<String, String> _localRenamedPanels = {};
 
   // Active subscription for user profile pairedDevices
   StreamSubscription<SystemDocumentSnapshot>? _userSubscription;
@@ -227,11 +238,14 @@ class _HomeScreenState extends State<HomeScreen> {
   Map<String, String> _connectedSitesMap = {};
   Set<String> _userDetectedPanels = {};
   Map<String, String> _panelToAggregatorMap = {};
+  Set<String> _telemetryPanelIds = {};
 
   List<String> _userPairedDevices = [];
 
-  // Real-time listener state for pre-aggregated time-range totals
+  // Real-time listener state for pre-aggregated time-range totals & peaks
   double _aggregatedTotalKwh = 0.0;
+  double _aggregatedPeakOutputKw = 0.0;
+  Map<String, double> _panelTimeRangeKwh = {};
 
   @override
   void initState() {
@@ -248,7 +262,14 @@ class _HomeScreenState extends State<HomeScreen> {
 
   @override
   void dispose() {
-    _analyticsSubscription?.cancel();
+    for (final sub in _analyticsSubscriptions) {
+      sub.cancel();
+    }
+    _analyticsSubscriptions.clear();
+    for (final sub in _deviceNameSubscriptions) {
+      sub.cancel();
+    }
+    _deviceNameSubscriptions.clear();
     _userSubscription?.cancel();
     _sitesSubscription?.cancel();
     super.dispose();
@@ -268,6 +289,7 @@ class _HomeScreenState extends State<HomeScreen> {
             final Map<String, String> siteMap = {};
             final Set<String> detectedPanels = {};
             final Map<String, String> panelToAgg = {};
+            final Map<String, String> sitePanelNames = {};
 
             for (int i = 0; i < snapshot.docs.length; i++) {
               final doc = snapshot.docs[i];
@@ -290,12 +312,26 @@ class _HomeScreenState extends State<HomeScreen> {
                   panelToAgg[pStr] = doc.id;
                 }
               }
+
+              final rawPanelNames = _asMap(data['panel_names']);
+              if (rawPanelNames.isNotEmpty) {
+                rawPanelNames.forEach((k, v) {
+                  final keyStr = k.toString().trim();
+                  final valStr = v?.toString().trim() ?? '';
+                  if (keyStr.isNotEmpty && valStr.isNotEmpty) {
+                    sitePanelNames[keyStr] = valStr;
+                  }
+                });
+              }
             }
             setState(() {
               _connectedSitesMap = siteMap;
               _userDetectedPanels = detectedPanels;
               _panelToAggregatorMap = panelToAgg;
+              _sitePanelNames = sitePanelNames;
             });
+            _listenToDeviceNames();
+            _listenToAggregatedTotals();
           }
         });
   }
@@ -317,137 +353,275 @@ class _HomeScreenState extends State<HomeScreen> {
             setState(() {
               _userPairedDevices = paired.map((e) => e.toString()).toList();
             });
+            _listenToDeviceNames();
+            _listenToAggregatedTotals();
           }
         });
   }
 
-  /// Listens to pre-aggregated Firestore analytics collection for current user
-  void _listenToAggregatedTotals() {
-    _analyticsSubscription?.cancel();
+  /// Listens to devices/{panelId} so user-renamed panel names persist across telemetry pushes
+  void _listenToDeviceNames() {
+    final Set<String> panelIds = {
+      ..._userDetectedPanels,
+      ..._userPairedDevices,
+      ..._telemetryPanelIds,
+    }.where((id) => id.trim().isNotEmpty).toSet();
 
+    final sortedIds = panelIds.toList()..sort();
+    final signature = sortedIds.join(',');
+    if (signature == _lastDeviceNamesSignature) return;
+    _lastDeviceNamesSignature = signature;
+
+    for (final sub in _deviceNameSubscriptions) {
+      sub.cancel();
+    }
+    _deviceNameSubscriptions.clear();
+
+    for (final panelId in sortedIds) {
+      final sub = FirebaseFirestore.instance
+          .collection('devices')
+          .doc(panelId)
+          .snapshots(includeMetadataChanges: false)
+          .listen((doc) {
+            if (!mounted) return;
+            final customName =
+                doc.data()?['panel_name']?.toString().trim() ?? '';
+            setState(() {
+              if (customName.isNotEmpty) {
+                _devicePanelNames[panelId] = customName;
+              } else {
+                _devicePanelNames.remove(panelId);
+              }
+            });
+          });
+      _deviceNameSubscriptions.add(sub);
+    }
+  }
+
+  bool _isAutoGeneratedPanelName(
+    String candidate,
+    String panelId,
+    String groupName,
+  ) {
+    final lower = candidate.trim().toLowerCase();
+    if (lower.isEmpty) return true;
+    final idLower = panelId.trim().toLowerCase();
+    final groupLower = groupName.trim().toLowerCase();
+    return lower == idLower ||
+        lower == 'solar panel $idLower' ||
+        lower == '$idLower - $groupLower' ||
+        lower == _AppStrings.unnamedPanel.toLowerCase();
+  }
+
+  String _resolveDisplayPanelName({
+    required String panelId,
+    required SystemJsonMap panelData,
+    required int panelIndex,
+    required String groupName,
+  }) {
+    final defaultSequenceName = 'Panel_$panelIndex - $groupName';
+
+    final localName = _localRenamedPanels[panelId]?.trim();
+    if (localName != null && localName.isNotEmpty) {
+      return localName;
+    }
+
+    final deviceName = _devicePanelNames[panelId]?.trim();
+    if (deviceName != null &&
+        !_isAutoGeneratedPanelName(deviceName, panelId, groupName)) {
+      return deviceName;
+    }
+
+    final siteSavedName = _sitePanelNames[panelId]?.trim();
+    if (siteSavedName != null &&
+        !_isAutoGeneratedPanelName(siteSavedName, panelId, groupName)) {
+      return siteSavedName;
+    }
+
+    final telemetryName = (panelData['panel_name'] ?? panelData['name'] ?? '')
+        .toString()
+        .trim();
+    if (telemetryName.isNotEmpty &&
+        !_isAutoGeneratedPanelName(telemetryName, panelId, groupName)) {
+      return telemetryName;
+    }
+
+    return defaultSequenceName;
+  }
+
+  List<String> _resolveAnalyticsTargets() {
+    if (_connectedSitesMap.isEmpty) {
+      return [];
+    }
     final user = FirebaseAuth.instance.currentUser;
-    final String docId = (user != null && user.uid.isNotEmpty)
-        ? '${_AppFirestore.userDocPrefix}${user.uid}'
-        : _AppFirestore.fallbackSystemDoc;
+    final Set<String> targets = {
+      ..._connectedSitesMap.keys,
+      ..._userDetectedPanels,
+      ..._telemetryPanelIds,
+    };
+    if (user != null && user.uid.isNotEmpty) {
+      targets.add('${_AppFirestore.userDocPrefix}${user.uid}');
+    }
+    return targets.where((t) => t.trim().isNotEmpty).toList()..sort();
+  }
 
-    final DateTime now = DateTime.now();
-    final String dateStr =
-        "${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}";
-
+  String _computeWeekDocId(DateTime now) {
     final daysSinceSun = (now.weekday % 7);
     final sunDate = now.subtract(Duration(days: daysSinceSun));
-    final dayOfYear = int.parse(
-      now.difference(DateTime(now.year, 1, 1)).inDays.toString(),
-    );
+    final dayOfYear = now.difference(DateTime(now.year, 1, 1)).inDays + 1;
     final wNum = ((dayOfYear - now.weekday + 10) / 7)
         .floor()
         .toString()
         .padLeft(2, '0');
-    final weekStr = "${sunDate.year}-W$wNum";
-    final yearStr = "${now.year}";
+    return '${sunDate.year}-W$wNum';
+  }
 
-    void attachListener(String targetDoc) {
-      if (selectedTimeRange == _AppStrings.timeRangeToday) {
-        _analyticsSubscription = FirebaseFirestore.instance
-            .collection(_AppFirestore.collectionAnalytics)
-            .doc(targetDoc)
-            .collection(_AppFirestore.collectionDaily)
-            .doc(dateStr)
-            .snapshots()
-            .listen((doc) {
-              if (doc.exists && mounted) {
-                setState(() {
-                  _aggregatedTotalKwh =
-                      (doc.data()?[_AppFirestore.fieldTotalKwh] as num?)
-                          ?.toDouble() ??
-                      0.0;
-                });
-              } else if (targetDoc != _AppFirestore.fallbackSystemDoc) {
-                attachListener(_AppFirestore.fallbackSystemDoc);
-              }
-            });
-      } else if (selectedTimeRange == _AppStrings.timeRangeThisWeek) {
-        _analyticsSubscription = FirebaseFirestore.instance
-            .collection(_AppFirestore.collectionAnalytics)
-            .doc(targetDoc)
-            .collection(_AppFirestore.collectionWeekly)
-            .doc(weekStr)
-            .snapshots()
-            .listen((doc) {
-              if (doc.exists && mounted) {
-                setState(() {
-                  _aggregatedTotalKwh =
-                      (doc.data()?[_AppFirestore.fieldTotalKwh] as num?)
-                          ?.toDouble() ??
-                      0.0;
-                });
-              } else if (targetDoc != _AppFirestore.fallbackSystemDoc) {
-                attachListener(_AppFirestore.fallbackSystemDoc);
-              }
-            });
-      } else if (selectedTimeRange == _AppStrings.timeRangeThisMonth ||
-          selectedTimeRange == _AppStrings.timeRangeThisYear) {
-        _analyticsSubscription = FirebaseFirestore.instance
-            .collection(_AppFirestore.collectionAnalytics)
-            .doc(targetDoc)
-            .collection(_AppFirestore.collectionAnnually)
-            .doc(yearStr)
-            .snapshots()
-            .listen((doc) {
-              if (doc.exists && mounted) {
-                final data = doc.data() ?? {};
-                if (selectedTimeRange == _AppStrings.timeRangeThisYear) {
-                  setState(() {
-                    _aggregatedTotalKwh =
-                        (data[_AppFirestore.fieldTotalKwh] as num?)
-                            ?.toDouble() ??
-                        0.0;
-                  });
-                } else {
-                  final monthNames = [
-                    'Jan',
-                    'Feb',
-                    'Mar',
-                    'Apr',
-                    'May',
-                    'Jun',
-                    'Jul',
-                    'Aug',
-                    'Sep',
-                    'Oct',
-                    'Nov',
-                    'Dec',
-                  ];
-                  final currentMonthLabel = monthNames[now.month - 1];
-                  final bars =
-                      data[_AppFirestore.fieldBars] as Map<String, dynamic>? ??
-                      {};
-                  final monthVal = bars[currentMonthLabel];
+  /// Listens to pre-aggregated Firestore analytics collection across user panels & sites
+  void _listenToAggregatedTotals({bool forceResubscribe = false}) {
+    final targets = _resolveAnalyticsTargets();
+    final signature = '$selectedTimeRange|${targets.join(",")}';
+    if (!forceResubscribe && signature == _lastAnalyticsSignature) {
+      return;
+    }
+    _lastAnalyticsSignature = signature;
 
-                  double mKwh = 0.0;
-                  if (monthVal is Map) {
-                    mKwh =
-                        (monthVal[_AppFirestore.fieldRawKwh] as num?)
-                            ?.toDouble() ??
-                        (monthVal[_AppFirestore.fieldVal] as num?)
-                            ?.toDouble() ??
-                        0.0;
-                  } else if (monthVal is num) {
-                    mKwh = monthVal.toDouble();
-                  }
+    for (final sub in _analyticsSubscriptions) {
+      sub.cancel();
+    }
+    _analyticsSubscriptions.clear();
 
-                  setState(() {
-                    _aggregatedTotalKwh = mKwh;
-                  });
-                }
-              } else if (targetDoc != _AppFirestore.fallbackSystemDoc) {
-                attachListener(_AppFirestore.fallbackSystemDoc);
-              }
-            });
+    if (targets.isEmpty) {
+      if (mounted) {
+        setState(() {
+          _aggregatedTotalKwh = 0.0;
+          _aggregatedPeakOutputKw = 0.0;
+          _panelTimeRangeKwh = {};
+        });
       }
+      return;
     }
 
-    attachListener(docId);
+    final DateTime now = DateTime.now();
+    final String dateStr =
+        "${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}";
+    final String weekStr = _computeWeekDocId(now);
+    final String yearStr = "${now.year}";
+
+    final String subCol;
+    final String docKey;
+    if (selectedTimeRange == _AppStrings.timeRangeToday) {
+      subCol = _AppFirestore.collectionDaily;
+      docKey = dateStr;
+    } else if (selectedTimeRange == _AppStrings.timeRangeThisWeek) {
+      subCol = _AppFirestore.collectionWeekly;
+      docKey = weekStr;
+    } else {
+      subCol = _AppFirestore.collectionAnnually;
+      docKey = yearStr;
+    }
+
+    final Map<String, double> totalByTarget = {};
+    final Map<String, Map<String, double>> barsByTarget = {};
+
+    void recomputeTotals() {
+      if (!mounted) return;
+      double totalSum = 0.0;
+      final Map<String, double> mergedBars = {};
+
+      totalByTarget.forEach((target, kwh) {
+        totalSum += max(0.0, kwh);
+      });
+
+      barsByTarget.forEach((_, bars) {
+        bars.forEach((bucket, val) {
+          mergedBars[bucket] = max(0.0, (mergedBars[bucket] ?? 0.0) + val);
+        });
+      });
+
+      double peak = 0.0;
+      for (final v in mergedBars.values) {
+        if (v > peak) peak = v;
+      }
+
+      setState(() {
+        _aggregatedTotalKwh = max(0.0, totalSum);
+        _aggregatedPeakOutputKw = max(0.0, peak);
+        _panelTimeRangeKwh = Map<String, double>.from(totalByTarget);
+      });
+    }
+
+    const monthNames = [
+      'Jan',
+      'Feb',
+      'Mar',
+      'Apr',
+      'May',
+      'Jun',
+      'Jul',
+      'Aug',
+      'Sep',
+      'Oct',
+      'Nov',
+      'Dec',
+    ];
+    final currentMonthLabel = monthNames[now.month - 1];
+
+    for (final targetDoc in targets) {
+      final sub = FirebaseFirestore.instance
+          .collection(_AppFirestore.collectionAnalytics)
+          .doc(targetDoc)
+          .collection(subCol)
+          .doc(docKey)
+          .snapshots(includeMetadataChanges: false)
+          .listen((doc) {
+            if (!mounted) return;
+            if (!doc.exists || doc.data() == null) {
+              totalByTarget.remove(targetDoc);
+              barsByTarget.remove(targetDoc);
+              recomputeTotals();
+              return;
+            }
+
+            final data = doc.data()!;
+            final barsRaw = _asMap(data[_AppFirestore.fieldBars]);
+
+            final Map<String, double> parsedBars = {};
+            barsRaw.forEach((k, rawVal) {
+              double v = 0.0;
+              if (rawVal is Map) {
+                v =
+                    (rawVal[_AppFirestore.fieldRawKwh] as num?)?.toDouble() ??
+                    (rawVal[_AppFirestore.fieldVal] as num?)?.toDouble() ??
+                    0.0;
+              } else if (rawVal is num) {
+                v = rawVal.toDouble();
+              }
+              parsedBars[k] = max(0.0, v);
+            });
+
+            if (selectedTimeRange == _AppStrings.timeRangeThisMonth) {
+              final double mKwh = parsedBars[currentMonthLabel] ?? 0.0;
+              totalByTarget[targetDoc] = mKwh;
+              barsByTarget[targetDoc] = mKwh > 0
+                  ? {currentMonthLabel: mKwh}
+                  : {};
+            } else {
+              double docTotal =
+                  (data[_AppFirestore.fieldTotalKwh] as num?)?.toDouble() ??
+                  (data['total_kwh'] as num?)?.toDouble() ??
+                  0.0;
+              if (docTotal <= 0.0 && parsedBars.isNotEmpty) {
+                docTotal = parsedBars.values.fold(0.0, (s, v) => s + v);
+              }
+              totalByTarget[targetDoc] = max(0.0, docTotal);
+              barsByTarget[targetDoc] = parsedBars;
+            }
+
+            recomputeTotals();
+          });
+
+      _analyticsSubscriptions.add(sub);
+    }
   }
 
   Future<void> _handleLogout() async {
@@ -518,25 +692,71 @@ class _HomeScreenState extends State<HomeScreen> {
                 final newName = controller.text.trim();
                 if (newName.isNotEmpty) {
                   Navigator.pop(dialogContext);
-                  try {
-                    final docRef = FirebaseFirestore.instance
-                        .collection(_AppFirestore.collectionSystemStatus)
-                        .doc(_AppFirestore.docCurrent);
-
-                    await docRef.update({
-                      'panels.$panelId.panel_name': newName,
+                  if (mounted) {
+                    setState(() {
+                      _localRenamedPanels[panelId] = newName;
+                      _devicePanelNames[panelId] = newName;
+                      _sitePanelNames[panelId] = newName;
                     });
+                  }
 
+                  final currentUid = FirebaseAuth.instance.currentUser?.uid;
+                  final String? aggId =
+                      _panelToAggregatorMap[panelId] ??
+                      (_connectedSitesMap.length == 1
+                          ? _connectedSitesMap.keys.first
+                          : null);
+
+                  bool savedAny = false;
+                  Object? lastError;
+
+                  try {
                     await FirebaseFirestore.instance
                         .collection('devices')
                         .doc(panelId)
-                        .set({'panel_name': newName}, SetOptions(merge: true));
+                        .set({
+                          'panel_name': newName,
+                          if (currentUid != null) 'owner_uid': currentUid,
+                        }, SetOptions(merge: true));
+                    savedAny = true;
                   } catch (e) {
-                    if (mounted) {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        SnackBar(content: Text('Error renaming panel: $e')),
-                      );
+                    lastError = e;
+                  }
+
+                  if (aggId != null && aggId.isNotEmpty) {
+                    try {
+                      await FirebaseFirestore.instance
+                          .collection('aggregators')
+                          .doc(aggId)
+                          .set({
+                            'panel_names': {panelId: newName},
+                          }, SetOptions(merge: true));
+                      savedAny = true;
+                    } catch (e) {
+                      lastError = e;
                     }
+                  }
+
+                  try {
+                    await FirebaseFirestore.instance
+                        .collection(_AppFirestore.collectionSystemStatus)
+                        .doc(_AppFirestore.docCurrent)
+                        .set({
+                          'panels': {
+                            panelId: {'panel_name': newName},
+                          },
+                        }, SetOptions(merge: true));
+                    savedAny = true;
+                  } catch (e) {
+                    lastError = e;
+                  }
+
+                  if (!savedAny && mounted && lastError != null) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(
+                        content: Text('Error renaming panel: $lastError'),
+                      ),
+                    );
                   }
                 }
               },
@@ -546,6 +766,14 @@ class _HomeScreenState extends State<HomeScreen> {
         );
       },
     );
+  }
+
+  SystemJsonMap _asMap(dynamic raw) {
+    if (raw is Map<String, dynamic>) return raw;
+    if (raw is Map) {
+      return raw.map((key, value) => MapEntry(key.toString(), value));
+    }
+    return <String, dynamic>{};
   }
 
   @override
@@ -566,108 +794,141 @@ class _HomeScreenState extends State<HomeScreen> {
 
             final SystemJsonMap telemetryData =
                 (snapshot.hasData && snapshot.data!.data() != null)
-                ? snapshot.data!.data()! as SystemJsonMap
-                : {} as SystemJsonMap;
+                ? _asMap(snapshot.data!.data())
+                : <String, dynamic>{};
 
-            final SystemJsonMap? batteryMap =
-                telemetryData[_AppFirestore.fieldBattery] as SystemJsonMap?;
+            final SystemJsonMap batteryMap = _asMap(
+              telemetryData[_AppFirestore.fieldBattery],
+            );
             final double soc =
-                (batteryMap?[_AppFirestore.fieldBatterySoc] ??
-                        batteryMap?[_AppFirestore.fieldSoc] ??
-                        telemetryData[_AppFirestore.fieldBatterySoc] ??
-                        telemetryData[_AppFirestore.fieldSoc] ??
-                        widget.currentPercentage)
+                ((batteryMap[_AppFirestore.fieldBatterySoc] ??
+                            batteryMap[_AppFirestore.fieldSoc] ??
+                            telemetryData[_AppFirestore.fieldBatterySoc] ??
+                            telemetryData[_AppFirestore.fieldSoc] ??
+                            widget.currentPercentage)
+                        as num)
                     .toDouble();
 
-            final double liveTotalToday =
-                (telemetryData[_AppFirestore.fieldTotalKwhToday] ??
-                        telemetryData[_AppFirestore.fieldTotalGeneratedKwh] ??
-                        0.0)
-                    .toDouble();
+            final double tariffRate =
+                ((telemetryData['tariff_rate_per_kwh'] as num?)?.toDouble() ??
+                        12.0)
+                    .clamp(0.0, double.infinity);
 
-            final double displayTotalGenerated =
-                selectedTimeRange == _AppStrings.timeRangeThisWeek &&
-                    _aggregatedTotalKwh == 0.0
-                ? liveTotalToday
-                : (_aggregatedTotalKwh == 0.0
-                      ? liveTotalToday
-                      : _aggregatedTotalKwh);
+            // Strictly clamp live metrics to positive values only (no usage / negative values on dashboard)
+            final bool hasClaimedSites = _connectedSitesMap.isNotEmpty;
 
-            final double peakOutput =
-                (telemetryData[_AppFirestore.fieldPeakOutputKw] ??
-                        telemetryData[_AppFirestore.fieldPeakPower] ??
-                        0.0)
-                    .toDouble();
+            final double liveTotalToday = hasClaimedSites
+                ? ((telemetryData[_AppFirestore.fieldTotalKwhToday] ??
+                            telemetryData[_AppFirestore
+                                .fieldTotalGeneratedKwh] ??
+                            0.0)
+                        .toDouble())
+                    .clamp(0.0, double.infinity)
+                : 0.0;
 
-            final double estimatedSavings =
-                (telemetryData[_AppFirestore.fieldEstimatedSavingsPhp] ??
-                        telemetryData[_AppFirestore.fieldEstimatedSavings] ??
-                        telemetryData[_AppFirestore.fieldSavingsPhp] ??
-                        0.0)
-                    .toDouble();
+            final double displayTotalGenerated = hasClaimedSites
+                ? (_aggregatedTotalKwh > 0.0
+                        ? _aggregatedTotalKwh
+                        : liveTotalToday)
+                    .clamp(0.0, double.infinity)
+                : 0.0;
 
-            final SystemJsonMap rawGroupsMap =
-                telemetryData[_AppFirestore.fieldGroups] as SystemJsonMap? ??
-                {};
+            final double telemetryPeakOutput = hasClaimedSites
+                ? ((telemetryData[_AppFirestore.fieldPeakOutputKw] ??
+                            telemetryData[_AppFirestore.fieldPeakPower] ??
+                            0.0)
+                        .toDouble())
+                    .clamp(0.0, double.infinity)
+                : 0.0;
 
-            final SystemJsonMap rawPanelsMap =
-                telemetryData[_AppFirestore.fieldPanels] as SystemJsonMap? ??
-                {};
+            final double peakOutput = hasClaimedSites
+                ? (_aggregatedPeakOutputKw > 0.0
+                        ? _aggregatedPeakOutputKw
+                        : telemetryPeakOutput)
+                    .clamp(0.0, double.infinity)
+                : 0.0;
+
+            final double telemetrySavings = hasClaimedSites
+                ? ((telemetryData[_AppFirestore.fieldEstimatedSavingsPhp] ??
+                            telemetryData[_AppFirestore
+                                .fieldEstimatedSavings] ??
+                            telemetryData[_AppFirestore.fieldSavingsPhp] ??
+                            0.0)
+                        .toDouble())
+                    .clamp(0.0, double.infinity)
+                : 0.0;
+
+            final double estimatedSavings = hasClaimedSites
+                ? (_aggregatedTotalKwh > 0.0
+                        ? (_aggregatedTotalKwh * tariffRate)
+                        : (telemetrySavings > 0.0
+                              ? telemetrySavings
+                              : displayTotalGenerated * tariffRate))
+                    .clamp(0.0, double.infinity)
+                : 0.0;
+
+            final SystemJsonMap rawGroupsMap = _asMap(
+              telemetryData[_AppFirestore.fieldGroups],
+            );
+
+            final SystemJsonMap rawPanelsMap = _asMap(
+              telemetryData[_AppFirestore.fieldPanels],
+            );
 
             final String? currentUid = FirebaseAuth.instance.currentUser?.uid;
             final SystemJsonMap userPanelsMap = {};
 
-            // Process telemetry panels from system_status/current
-            rawPanelsMap.forEach((pId, pData) {
-              if (pData is SystemJsonMap) {
-                final String? ownerUid =
-                    pData[_AppFirestore.fieldOwnerUid] ??
-                    pData[_AppFirestore.fieldOwnerUidCamel];
-                final String? aggregatorId =
-                    pData['aggregator_id']?.toString() ??
-                    _panelToAggregatorMap[pId];
+            // Process telemetry panels from system_status/current (only for actively claimed aggregators)
+            if (_connectedSitesMap.isNotEmpty) {
+              rawPanelsMap.forEach((pId, pDataRaw) {
+                if (pDataRaw is Map) {
+                  final SystemJsonMap pData = _asMap(pDataRaw);
+                  final String? aggregatorId =
+                      pData['aggregator_id']?.toString() ??
+                      _panelToAggregatorMap[pId];
 
-                final bool isOwner =
-                    (currentUid != null &&
-                    ownerUid != null &&
-                    ownerUid == currentUid);
+                  final bool isClaimedByConnectedSite =
+                      aggregatorId != null &&
+                      _connectedSitesMap.keys.any(
+                        (k) => k.toLowerCase() == aggregatorId.toLowerCase(),
+                      );
 
-                final bool isClaimedByConnectedSite =
-                    aggregatorId != null &&
-                    _connectedSitesMap.keys.any(
-                      (k) => k.toLowerCase() == aggregatorId.toLowerCase(),
-                    );
+                  final bool isDetectedInClaimedSite =
+                      _userDetectedPanels.contains(pId) ||
+                      _panelToAggregatorMap.containsKey(pId);
 
-                final bool isDetectedInClaimedSite =
-                    _userDetectedPanels.contains(pId) ||
-                    _panelToAggregatorMap.containsKey(pId);
-
-                final bool isPaired = _userPairedDevices.contains(pId);
-
-                if (isOwner ||
-                    isClaimedByConnectedSite ||
-                    isDetectedInClaimedSite ||
-                    isPaired) {
-                  userPanelsMap[pId] = pData;
+                  if (isClaimedByConnectedSite || isDetectedInClaimedSite) {
+                    userPanelsMap[pId] = pData;
+                  }
                 }
-              }
-            });
+              });
+            }
 
             // Synthesize fallback panel entries for detected panels not yet in telemetryData
             for (final pId in _userDetectedPanels) {
               if (!userPanelsMap.containsKey(pId)) {
                 final String aggId = _panelToAggregatorMap[pId] ?? '';
-                final String groupName =
-                    _connectedSitesMap[aggId] ?? 'Aggregator';
                 userPanelsMap[pId] = {
                   'panel_id': pId,
-                  'panel_name': '$pId - $groupName',
                   'aggregator_id': aggId,
                   'owner_uid': currentUid,
                   'sensor_data': {'output_power_w': 0.0},
                   'power_kwh': 0.0,
                 };
               }
+            }
+
+            final discoveredPanelIds = userPanelsMap.keys
+                .map((k) => k.toString())
+                .toSet();
+            if (discoveredPanelIds.length != _telemetryPanelIds.length ||
+                !_telemetryPanelIds.containsAll(discoveredPanelIds)) {
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                if (!mounted) return;
+                _telemetryPanelIds = discoveredPanelIds;
+                _listenToDeviceNames();
+                _listenToAggregatedTotals();
+              });
             }
 
             final SystemJsonMap userGroupsMap = {};
@@ -680,8 +941,9 @@ class _HomeScreenState extends State<HomeScreen> {
               };
             });
 
-            rawGroupsMap.forEach((gId, gData) {
-              if (gData is SystemJsonMap) {
+            rawGroupsMap.forEach((gId, gDataRaw) {
+              if (gDataRaw is Map) {
+                final SystemJsonMap gData = _asMap(gDataRaw);
                 final String? groupOwner =
                     gData[_AppFirestore.fieldOwnerUid] ??
                     gData[_AppFirestore.fieldOwnerUidCamel];
@@ -874,12 +1136,14 @@ class _HomeScreenState extends State<HomeScreen> {
 
       groupList.sort((a, b) {
         final int orderA =
-            a[_AppFirestore.fieldGroupOrder] ??
-            a[_AppFirestore.fieldOrder] ??
+            ((a[_AppFirestore.fieldGroupOrder] ?? a[_AppFirestore.fieldOrder])
+                    as num?)
+                ?.toInt() ??
             0;
         final int orderB =
-            b[_AppFirestore.fieldGroupOrder] ??
-            b[_AppFirestore.fieldOrder] ??
+            ((b[_AppFirestore.fieldGroupOrder] ?? b[_AppFirestore.fieldOrder])
+                    as num?)
+                ?.toInt() ??
             0;
         return orderA.compareTo(orderB);
       });
@@ -1007,30 +1271,46 @@ class _HomeScreenState extends State<HomeScreen> {
       );
     }
 
-    List<SystemJsonMap> allPanelsList = panelsMap.values
-        .map((e) => SystemJsonMap.from(e as Map))
-        .toList();
+    List<SystemJsonMap> allPanelsList = panelsMap.entries.map((entry) {
+      final map = SystemJsonMap.from(entry.value as Map);
+      map['panel_id'] ??= entry.key;
+      return map;
+    }).toList();
 
     allPanelsList.sort((a, b) {
       final int orderA =
-          a[_AppFirestore.fieldPanelOrder] ?? a[_AppFirestore.fieldOrder] ?? 0;
+          ((a[_AppFirestore.fieldPanelOrder] ?? a[_AppFirestore.fieldOrder])
+                  as num?)
+              ?.toInt() ??
+          0;
       final int orderB =
-          b[_AppFirestore.fieldPanelOrder] ?? b[_AppFirestore.fieldOrder] ?? 0;
-      return orderA.compareTo(orderB);
+          ((b[_AppFirestore.fieldPanelOrder] ?? b[_AppFirestore.fieldOrder])
+                  as num?)
+              ?.toInt() ??
+          0;
+      final int cmp = orderA.compareTo(orderB);
+      if (cmp != 0) return cmp;
+      return (a['panel_id'] ?? '').toString().compareTo(
+        (b['panel_id'] ?? '').toString(),
+      );
     });
 
     List<MapEntry<String, SystemJsonMap>> groupEntries = groupsMap.entries
-        .map((e) => MapEntry(e.key, SystemJsonMap.from(e.value as Map)))
+        .map((e) => MapEntry(e.key, _asMap(e.value)))
         .toList();
 
     groupEntries.sort((a, b) {
       final int orderA =
-          a.value[_AppFirestore.fieldGroupOrder] ??
-          a.value[_AppFirestore.fieldOrder] ??
+          ((a.value[_AppFirestore.fieldGroupOrder] ??
+                      a.value[_AppFirestore.fieldOrder])
+                  as num?)
+              ?.toInt() ??
           0;
       final int orderB =
-          b.value[_AppFirestore.fieldGroupOrder] ??
-          b.value[_AppFirestore.fieldOrder] ??
+          ((b.value[_AppFirestore.fieldGroupOrder] ??
+                      b.value[_AppFirestore.fieldOrder])
+                  as num?)
+              ?.toInt() ??
           0;
       return orderA.compareTo(orderB);
     });
@@ -1064,7 +1344,7 @@ class _HomeScreenState extends State<HomeScreen> {
       );
     }
 
-    // Evaluate preloaded status from system telemetry timestamps (Supports Timestamp, String, and Epoch int)
+    // Evaluate preloaded status from system telemetry timestamps
     final lastUpdatedVal = telemetryData['last_updated'];
     DateTime? lastUpdatedTime;
     bool isOpiOffline = true;
@@ -1147,25 +1427,35 @@ class _HomeScreenState extends State<HomeScreen> {
               panelData['id']?.toString() ??
               'panel_$panelIndex';
 
-          final String displayPanelName =
-              panelData['panel_name']?.toString() ??
-              panelData['name']?.toString() ??
-              '$panelId - $groupName';
+          final String displayPanelName = _resolveDisplayPanelName(
+            panelId: panelId,
+            panelData: panelData,
+            panelIndex: panelIndex,
+            groupName: groupName,
+          );
 
-          final SystemJsonMap? sensorData =
-              panelData[_AppFirestore.fieldSensorData] as SystemJsonMap?;
+          final SystemJsonMap sensorData = _asMap(
+            panelData[_AppFirestore.fieldSensorData],
+          );
 
           final double rawPowerW =
-              (sensorData?[_AppFirestore.fieldOutputPowerW] ?? 0.0).toDouble();
+              ((sensorData[_AppFirestore.fieldOutputPowerW] ?? 0.0) as num)
+                  .toDouble();
 
-          final double value =
-              sensorData?[_AppFirestore.fieldOutputPowerW] != null
+          // Enforce positive actual gain value (no usage or negative numbers shown on individual panel cards)
+          final double rawVal =
+              sensorData[_AppFirestore.fieldOutputPowerW] != null
               ? rawPowerW / 1000.0
-              : (panelData[_AppFirestore.fieldPowerKwh] ??
-                        panelData[_AppFirestore.fieldPowerW] ??
-                        panelData[_AppFirestore.fieldPower] ??
-                        0.0)
+              : ((panelData[_AppFirestore.fieldPowerKwh] ??
+                            panelData[_AppFirestore.fieldPowerW] ??
+                            panelData[_AppFirestore.fieldPower] ??
+                            0.0)
+                        as num)
                     .toDouble();
+
+          final double syncedPanelKwh = _panelTimeRangeKwh[panelId] ?? 0.0;
+          final double value = (syncedPanelKwh > 0.0 ? syncedPanelKwh : rawVal)
+              .clamp(0.0, double.infinity);
 
           final bool panelRemoved = panelData['panel_removed'] == true;
           final String preloadedStatus = isOpiOffline

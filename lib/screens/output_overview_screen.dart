@@ -2,6 +2,7 @@
 import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'analytics_screen.dart';
 
 /// Type definitions to prevent generic angle-bracket stripping issues
@@ -84,7 +85,12 @@ class SiteOutputItem {
     required this.totalKwh,
   });
 
-  factory SiteOutputItem.fromMap(String id, SystemJsonMap data) {
+  factory SiteOutputItem.fromMap(
+    String id,
+    SystemJsonMap data, [
+    SystemJsonMap? rootData,
+    Map<String, String>? extraNames,
+  ]) {
     final String resolvedId =
         (data[_AppFirestore.fieldAggregatorId] ??
                 data['aggregatorId'] ??
@@ -93,23 +99,103 @@ class SiteOutputItem {
                 (id.isNotEmpty ? id : ''))
             .toString();
 
-    String rawName =
-        (data[_AppFirestore.fieldAggregatorName] ??
-                data['aggregatorName'] ??
-                data[_AppFirestore.fieldGroupName] ??
-                data['group_name'] ??
-                data[_AppFirestore.fieldName] ??
-                data['name'] ??
-                data['title'] ??
-                (resolvedId.isNotEmpty ? resolvedId : null) ??
-                _AppStrings.fallbackSiteName)
-            .toString();
+    String? rawName =
+        data[_AppFirestore.fieldAggregatorName] as String? ??
+        data['aggregatorName'] as String? ??
+        data[_AppFirestore.fieldGroupName] as String? ??
+        data['group_name'] as String? ??
+        data[_AppFirestore.fieldName] as String? ??
+        data['name'] as String? ??
+        data['title'] as String?;
 
-    if (rawName.trim().isEmpty || rawName.trim().toLowerCase() == 'null') {
-      rawName = resolvedId.isNotEmpty
-          ? resolvedId
-          : _AppStrings.fallbackSiteName;
+    bool isInvalidName(String? n) {
+      if (n == null) return true;
+      final trimmed = n.trim();
+      return trimmed.isEmpty ||
+          trimmed.toLowerCase() == 'null' ||
+          trimmed == resolvedId;
     }
+
+    // If rawName is missing, empty, or equals resolvedId, look up in extraNames or rootData
+    if (isInvalidName(rawName) &&
+        extraNames != null &&
+        extraNames.containsKey(resolvedId)) {
+      rawName = extraNames[resolvedId];
+    }
+
+    if (isInvalidName(rawName) && rootData != null) {
+      // 1. Check groups / aggregators map in rootData
+      final groups =
+          rootData[_AppFirestore.fieldGroups] as SystemJsonMap? ??
+          rootData[_AppFirestore.fieldAggregators] as SystemJsonMap? ??
+          {};
+
+      if (groups.containsKey(resolvedId) && groups[resolvedId] is Map) {
+        final gMap = SystemJsonMap.from(groups[resolvedId] as Map);
+        final foundName =
+            (gMap[_AppFirestore.fieldAggregatorName] ??
+                    gMap[_AppFirestore.fieldGroupName] ??
+                    gMap[_AppFirestore.fieldName] ??
+                    gMap['name'])
+                ?.toString();
+        if (!isInvalidName(foundName)) {
+          rawName = foundName;
+        }
+      }
+
+      // 2. Iterate groups in rootData if resolvedId didn't match key directly
+      if (isInvalidName(rawName)) {
+        for (final entry in groups.entries) {
+          final gKey = entry.key;
+          final gVal = entry.value;
+          if (gVal is Map) {
+            final gMap = SystemJsonMap.from(gVal);
+            final gId =
+                (gMap[_AppFirestore.fieldAggregatorId] ??
+                        gMap[_AppFirestore.fieldGroupId] ??
+                        gKey)
+                    .toString();
+            if (gId == resolvedId) {
+              final foundName =
+                  (gMap[_AppFirestore.fieldAggregatorName] ??
+                          gMap[_AppFirestore.fieldGroupName] ??
+                          gMap[_AppFirestore.fieldName] ??
+                          gMap['name'])
+                      ?.toString();
+              if (!isInvalidName(foundName)) {
+                rawName = foundName;
+                break;
+              }
+            }
+          }
+        }
+      }
+
+      // 3. Check panels map in rootData
+      if (isInvalidName(rawName)) {
+        final panels = rootData['panels'] as SystemJsonMap? ?? {};
+        for (final pVal in panels.values) {
+          if (pVal is Map) {
+            final pMap = SystemJsonMap.from(pVal);
+            final aId =
+                (pMap['aggregator_id'] ?? pMap['aggregatorId'] ?? pMap['group'])
+                    ?.toString();
+            if (aId == resolvedId) {
+              final aName = (pMap['aggregator_name'] ?? pMap['group_name'])
+                  ?.toString();
+              if (!isInvalidName(aName)) {
+                rawName = aName;
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    final String finalName = (!isInvalidName(rawName) && rawName != null)
+        ? rawName.trim()
+        : (resolvedId.isNotEmpty ? resolvedId : _AppStrings.fallbackSiteName);
 
     final double rawKwh =
         ((data[_AppFirestore.fieldKwh] ??
@@ -122,7 +208,7 @@ class SiteOutputItem {
 
     return SiteOutputItem(
       id: resolvedId.isNotEmpty ? resolvedId : 'aggregator_01',
-      name: rawName,
+      name: finalName,
       totalKwh: max(0.0, rawKwh),
     );
   }
@@ -136,6 +222,45 @@ class OutputOverviewScreen extends StatefulWidget {
 }
 
 class _OutputOverviewScreenState extends State<OutputOverviewScreen> {
+  Map<String, String> _fetchedAggregatorNames = {};
+
+  @override
+  void initState() {
+    super.initState();
+    _loadAggregatorNames();
+  }
+
+  Future<void> _loadAggregatorNames() async {
+    try {
+      final uid = FirebaseAuth.instance.currentUser?.uid;
+      if (uid != null && uid.isNotEmpty) {
+        final snap = await FirebaseFirestore.instance
+            .collection('aggregators')
+            .where('owner_uid', isEqualTo: uid)
+            .get();
+
+        final Map<String, String> names = {};
+        for (var doc in snap.docs) {
+          final data = doc.data();
+          final rawName =
+              data['aggregator_name'] as String? ?? data['name'] as String?;
+          if (rawName != null &&
+              rawName.trim().isNotEmpty &&
+              rawName != 'Orangepi Device') {
+            names[doc.id] = rawName;
+          }
+        }
+        if (mounted && names.isNotEmpty) {
+          setState(() {
+            _fetchedAggregatorNames = names;
+          });
+        }
+      }
+    } catch (e) {
+      debugPrint('Error loading aggregator names for Output Overview: $e');
+    }
+  }
+
   List<SiteOutputItem> _getFallbackSites() {
     return [
       SiteOutputItem(
@@ -248,7 +373,14 @@ class _OutputOverviewScreenState extends State<OutputOverviewScreen> {
                               itemMap[_AppFirestore.fieldGroupId] ??
                               '')
                           .toString();
-                  sites.add(SiteOutputItem.fromMap(gId, itemMap));
+                  sites.add(
+                    SiteOutputItem.fromMap(
+                      gId,
+                      itemMap,
+                      data,
+                      _fetchedAggregatorNames,
+                    ),
+                  );
                 }
               }
             }
@@ -263,7 +395,12 @@ class _OutputOverviewScreenState extends State<OutputOverviewScreen> {
               aggregatorsMap.forEach((key, value) {
                 if (value is Map) {
                   sites.add(
-                    SiteOutputItem.fromMap(key, SystemJsonMap.from(value)),
+                    SiteOutputItem.fromMap(
+                      key,
+                      SystemJsonMap.from(value),
+                      data,
+                      _fetchedAggregatorNames,
+                    ),
                   );
                 }
               });
@@ -284,6 +421,7 @@ class _OutputOverviewScreenState extends State<OutputOverviewScreen> {
                               'aggregator_01')
                           .toString();
                   final aName =
+                      _fetchedAggregatorNames[aId] ??
                       (pMap['aggregator_name'] ?? pMap['panel_name'] ?? aId)
                           .toString();
                   final kwh = max(

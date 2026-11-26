@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
@@ -162,8 +163,14 @@ class MyApp extends StatelessWidget {
 class AnalyticsScreen extends StatefulWidget {
   final String? initialSiteId;
   final String? initialSiteName;
+  final bool openExportModalOnStart;
 
-  const AnalyticsScreen({super.key, this.initialSiteId, this.initialSiteName});
+  const AnalyticsScreen({
+    super.key,
+    this.initialSiteId,
+    this.initialSiteName,
+    this.openExportModalOnStart = false,
+  });
 
   @override
   State<AnalyticsScreen> createState() => _AnalyticsScreenState();
@@ -186,6 +193,7 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
   int _selectedTimeframe = 0; // 0: Daily, 1: Weekly, 2: Annually
   late PageController _pageController;
   int _activePageIndex = 0;
+  bool _hasInitializedPage = false;
 
   List<AnalyticsDocModel> _dailyDocs = [];
   List<AnalyticsDocModel> _weeklyDocs = [];
@@ -198,7 +206,11 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
   double _totalSystemKw = 0.0;
   double _tariffRate = 12.0;
 
-  final DateTime _latestDate = DateTime.now();
+  DateTime get _latestDate => DateTime.now();
+
+  String _formatLocalDate(DateTime dt) {
+    return '${dt.year}-${dt.month.toString().padLeft(2, '0')}-${dt.day.toString().padLeft(2, '0')}';
+  }
 
   List<SiteModel> _sites = [
     const SiteModel(groupId: 'all', groupName: 'All Sites', groupOrder: 0),
@@ -209,16 +221,26 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
   late SiteModel _selectedSite;
   bool _isLoadingSites = true;
   bool _isLoadingReadings = true;
+  bool _hasAutoOpenedExportModal = false;
+
+  // Persistent export request state per aggregator so closing the modal preserves pending/ready state
+  final Map<String, String> _activeExportRequestIds = {};
+  final Map<String, bool> _isSubmittingExportBySite = {};
+  final Map<String, DateTime> _pendingSubmittedAtBySite = {};
+
+  StreamSubscription<DocumentSnapshot>? _statusSubscription;
+  final List<StreamSubscription<QuerySnapshot>> _analyticsSubscriptions = [];
+  String _lastSubscribedSignature = '';
 
   @override
   void initState() {
     super.initState();
     _pageController = PageController(initialPage: 0);
 
-    if (widget.initialSiteId != null && widget.initialSiteName != null) {
+    if (widget.initialSiteId != null && widget.initialSiteId!.isNotEmpty) {
       _selectedSite = SiteModel(
         groupId: widget.initialSiteId!,
-        groupName: widget.initialSiteName!,
+        groupName: widget.initialSiteName ?? widget.initialSiteId!,
         groupOrder: 0,
       );
     } else {
@@ -226,6 +248,29 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
     }
 
     _loadFirestoreSites();
+
+    if (widget.openExportModalOnStart &&
+        widget.initialSiteId != null &&
+        widget.initialSiteId!.isNotEmpty &&
+        widget.initialSiteId != 'all') {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && !_hasAutoOpenedExportModal) {
+          _hasAutoOpenedExportModal = true;
+          _showExportCsvModal();
+        }
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _statusSubscription?.cancel();
+    for (final sub in _analyticsSubscriptions) {
+      sub.cancel();
+    }
+    _analyticsSubscriptions.clear();
+    _pageController.dispose();
+    super.dispose();
   }
 
   /// Maps UI daily labels to server bucket string variations safely (clamped >= 0)
@@ -253,26 +298,13 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
     return max(0.0, val);
   }
 
-  Future<void> _loadFirestoreSites() async {
+  Future<void> _loadFirestoreSites({bool forceResubscribe = false}) async {
     try {
       final String? currentUid = FirebaseAuth.instance.currentUser?.uid;
 
-      final docSnap = await FirebaseFirestore.instance
-          .collection('system_status')
-          .doc('current')
-          .get();
-
-      List<SiteModel> fetchedSites = [];
-      Map<String, List<String>> fetchedSitePanelIds = {};
-      List<String> fetchedAllPanelIds = ['panel_01'];
-      Map<String, double> calculatedOutputs = {};
-
-      List<OverviewGroupItem> fetchedDailyOverview = [];
-      List<OverviewGroupItem> fetchedWeeklyOverview = [];
-      List<OverviewGroupItem> fetchedAnnualOverview = [];
-
-      double dynamicSystemKw = 0.0;
-      double dynamicTariff = 12.0;
+      List<SiteModel> baseAggregatorSites = [];
+      Map<String, List<String>> baseSitePanelIds = {};
+      List<String> baseAllPanelIds = [];
 
       if (currentUid != null && currentUid.isNotEmpty) {
         try {
@@ -298,170 +330,251 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
                     .toList() ??
                 [];
 
-            fetchedSites.add(
+            baseAggregatorSites.add(
               SiteModel(groupId: doc.id, groupName: siteName, groupOrder: i),
             );
-            fetchedSitePanelIds[doc.id] = detectedPanels;
-            fetchedAllPanelIds.addAll(detectedPanels);
+            baseSitePanelIds[doc.id] = detectedPanels;
+            baseAllPanelIds.addAll(detectedPanels);
           }
         } catch (e) {
           debugPrint('Error fetching aggregators for analytics: $e');
         }
       }
 
-      if (docSnap.exists && docSnap.data() != null) {
-        final data = docSnap.data()!;
-        final groupsMap = data['groups'] as Map<String, dynamic>? ?? {};
-        final panelsMap = data['panels'] as Map<String, dynamic>? ?? {};
-
-        if (data.containsKey('tariff_rate_per_kwh')) {
-          dynamicTariff = max(
-            0.0,
-            (data['tariff_rate_per_kwh'] as num).toDouble(),
-          );
-        }
-        if (data.containsKey('total_system_kw')) {
-          dynamicSystemKw = max(
-            0.0,
-            (data['total_system_kw'] as num).toDouble(),
-          );
-        }
-
-        final overviewMap =
-            data['output_overview'] as Map<String, dynamic>? ?? {};
-        final rawDaily = (overviewMap['daily'] as List<dynamic>?) ?? [];
-        final rawWeekly = (overviewMap['weekly'] as List<dynamic>?) ?? [];
-        final rawAnnual = (overviewMap['annually'] as List<dynamic>?) ?? [];
-
-        fetchedDailyOverview = rawDaily
-            .where((item) => item is Map<String, dynamic>)
-            .map(
-              (item) => OverviewGroupItem.fromFirestore(
-                item as Map<String, dynamic>,
-                fetchedSites,
-              ),
-            )
-            .toList();
-        fetchedWeeklyOverview = rawWeekly
-            .where((item) => item is Map<String, dynamic>)
-            .map(
-              (item) => OverviewGroupItem.fromFirestore(
-                item as Map<String, dynamic>,
-                fetchedSites,
-              ),
-            )
-            .toList();
-        fetchedAnnualOverview = rawAnnual
-            .where((item) => item is Map<String, dynamic>)
-            .map(
-              (item) => OverviewGroupItem.fromFirestore(
-                item as Map<String, dynamic>,
-                fetchedSites,
-              ),
-            )
-            .toList();
-
-        panelsMap.forEach((pId, pData) {
-          if (!fetchedAllPanelIds.contains(pId)) {
-            fetchedAllPanelIds.add(pId.toString());
-          }
-        });
-
-        groupsMap.forEach((gId, gData) {
-          if (gData is Map<String, dynamic>) {
-            final groupOwner = gData['owner_uid'] ?? gData['ownerUid'];
-            final groupName = (gData['group_name'] ?? gData['name'] ?? '')
-                .toString();
-
-            double siteKw = 0.0;
-            panelsMap.forEach((pId, pData) {
-              if (pData is Map<String, dynamic>) {
-                final pGroup = pData['group']?.toString();
-                if (pGroup == gId || pGroup == groupName) {
-                  final sensorData =
-                      pData['sensor_data'] as Map<String, dynamic>?;
-                  if (sensorData != null &&
-                      sensorData.containsKey('output_power_w')) {
-                    siteKw +=
-                        max(
-                          0.0,
-                          (sensorData['output_power_w'] as num).toDouble(),
-                        ) /
-                        1000.0;
-                  }
-                }
-              }
-            });
-            calculatedOutputs[gId] = max(0.0, siteKw);
-
-            final hasMemberPanel = panelsMap.values.any((p) {
-              if (p is Map<String, dynamic>) {
-                final pGroup = p['group']?.toString();
-                final pOwner = p['owner_uid'] ?? p['ownerUid'];
-                return (pGroup == gId || pGroup == groupName) &&
-                    (pOwner == currentUid || currentUid == null);
-              }
-              return false;
-            });
-
-            if (!fetchedSites.any((s) => s.groupId == gId) &&
-                (groupOwner == currentUid ||
-                    hasMemberPanel ||
-                    currentUid == null)) {
-              fetchedSites.add(SiteModel.fromFirestore(gData, gId));
-            }
-          }
-        });
-
-        fetchedSites.sort((a, b) => a.groupOrder.compareTo(b.groupOrder));
+      if (forceResubscribe) {
+        _lastSubscribedSignature = '';
       }
 
-      setState(() {
-        _sites = [
-          const SiteModel(
-            groupId: 'all',
-            groupName: 'All Sites',
-            groupOrder: 0,
-          ),
-          ...fetchedSites,
-        ];
+      _statusSubscription?.cancel();
+      _statusSubscription = FirebaseFirestore.instance
+          .collection('system_status')
+          .doc('current')
+          .snapshots(includeMetadataChanges: false)
+          .listen(
+            (docSnap) {
+              if (!mounted) return;
 
-        _sitePanelIds = fetchedSitePanelIds;
-        _allPanelIds = fetchedAllPanelIds.toSet().toList();
-        _tariffRate = dynamicTariff;
-        if (dynamicSystemKw > 0) {
-          _totalSystemKw = dynamicSystemKw;
-        }
+              final fetchedSites = List<SiteModel>.from(baseAggregatorSites);
+              final fetchedSitePanelIds = Map<String, List<String>>.from(
+                baseSitePanelIds,
+              );
+              final fetchedAllPanelIds = List<String>.from(baseAllPanelIds);
+              final Map<String, double> calculatedOutputs = {};
 
-        _siteOutputs = calculatedOutputs;
-        _dailyOverview = fetchedDailyOverview;
-        _weeklyOverview = fetchedWeeklyOverview;
-        _annualOverview = fetchedAnnualOverview;
+              List<OverviewGroupItem> fetchedDailyOverview = [];
+              List<OverviewGroupItem> fetchedWeeklyOverview = [];
+              List<OverviewGroupItem> fetchedAnnualOverview = [];
 
-        if (widget.initialSiteId != null) {
-          final matched = _sites.firstWhere(
-            (s) => s.groupId == widget.initialSiteId,
-            orElse: () => _selectedSite,
+              double dynamicSystemKw = _totalSystemKw;
+              double dynamicTariff = _tariffRate;
+
+              if (docSnap.exists && docSnap.data() != null) {
+                final data = docSnap.data()!;
+                final groupsMap = data['groups'] as Map<String, dynamic>? ?? {};
+                final panelsMap = data['panels'] as Map<String, dynamic>? ?? {};
+
+                if (data.containsKey('tariff_rate_per_kwh')) {
+                  dynamicTariff = max(
+                    0.0,
+                    (data['tariff_rate_per_kwh'] as num).toDouble(),
+                  );
+                }
+                if (data.containsKey('total_system_kw')) {
+                  dynamicSystemKw = max(
+                    0.0,
+                    (data['total_system_kw'] as num).toDouble(),
+                  );
+                }
+
+                double kwSum = 0.0;
+                final activeAggIds = baseAggregatorSites
+                    .map((s) => s.groupId.toLowerCase())
+                    .toSet();
+                panelsMap.forEach((pId, pData) {
+                  if (pData is Map<String, dynamic>) {
+                    final pAgg = (pData['aggregator_id'] ?? '')
+                        .toString()
+                        .toLowerCase();
+                    final isClaimedPanel =
+                        (pAgg.isNotEmpty && activeAggIds.contains(pAgg)) ||
+                        fetchedAllPanelIds.contains(pId.toString());
+                    if (isClaimedPanel) {
+                      if (!fetchedAllPanelIds.contains(pId)) {
+                        fetchedAllPanelIds.add(pId.toString());
+                      }
+                      final meta = pData['metadata'] as Map<String, dynamic>?;
+                      if (meta != null && meta.containsKey('rated_power_w')) {
+                        kwSum +=
+                            max(
+                              0.0,
+                              (meta['rated_power_w'] as num).toDouble(),
+                            ) /
+                            1000.0;
+                      }
+                    }
+                  }
+                });
+                dynamicSystemKw = kwSum;
+
+                final overviewMap =
+                    data['output_overview'] as Map<String, dynamic>? ?? {};
+                final rawDaily = (overviewMap['daily'] as List<dynamic>?) ?? [];
+                final rawWeekly =
+                    (overviewMap['weekly'] as List<dynamic>?) ?? [];
+                final rawAnnual =
+                    (overviewMap['annually'] as List<dynamic>?) ?? [];
+
+                final activeSiteIds = fetchedSites
+                    .map((s) => s.groupId.toLowerCase())
+                    .toSet();
+
+                fetchedDailyOverview = rawDaily
+                    .where((item) => item is Map<String, dynamic>)
+                    .map(
+                      (item) => OverviewGroupItem.fromFirestore(
+                        item as Map<String, dynamic>,
+                        fetchedSites,
+                      ),
+                    )
+                    .where(
+                      (item) =>
+                          activeSiteIds.contains(item.groupId.toLowerCase()),
+                    )
+                    .toList();
+                fetchedWeeklyOverview = rawWeekly
+                    .where((item) => item is Map<String, dynamic>)
+                    .map(
+                      (item) => OverviewGroupItem.fromFirestore(
+                        item as Map<String, dynamic>,
+                        fetchedSites,
+                      ),
+                    )
+                    .where(
+                      (item) =>
+                          activeSiteIds.contains(item.groupId.toLowerCase()),
+                    )
+                    .toList();
+                fetchedAnnualOverview = rawAnnual
+                    .where((item) => item is Map<String, dynamic>)
+                    .map(
+                      (item) => OverviewGroupItem.fromFirestore(
+                        item as Map<String, dynamic>,
+                        fetchedSites,
+                      ),
+                    )
+                    .where(
+                      (item) =>
+                          activeSiteIds.contains(item.groupId.toLowerCase()),
+                    )
+                    .toList();
+
+                groupsMap.forEach((gId, gData) {
+                  if (gData is Map<String, dynamic>) {
+                    final groupOwner = gData['owner_uid'] ?? gData['ownerUid'];
+                    final groupName =
+                        (gData['group_name'] ?? gData['name'] ?? '').toString();
+
+                    double siteKw = 0.0;
+                    panelsMap.forEach((pId, pData) {
+                      if (pData is Map<String, dynamic>) {
+                        final pGroup = pData['group']?.toString();
+                        if (pGroup == gId || pGroup == groupName) {
+                          final sensorData =
+                              pData['sensor_data'] as Map<String, dynamic>?;
+                          if (sensorData != null &&
+                              sensorData.containsKey('output_power_w')) {
+                            siteKw +=
+                                max(
+                                  0.0,
+                                  (sensorData['output_power_w'] as num)
+                                      .toDouble(),
+                                ) /
+                                1000.0;
+                          }
+                        }
+                      }
+                    });
+                    calculatedOutputs[gId] = max(0.0, siteKw);
+
+                    final hasMemberPanel = panelsMap.values.any((p) {
+                      if (p is Map<String, dynamic>) {
+                        final pGroup = p['group']?.toString();
+                        final pOwner = p['owner_uid'] ?? p['ownerUid'];
+                        return (pGroup == gId || pGroup == groupName) &&
+                            (pOwner == currentUid || currentUid == null);
+                      }
+                      return false;
+                    });
+
+                    if (!fetchedSites.any((s) => s.groupId == gId) &&
+                        ((currentUid != null && groupOwner == currentUid) ||
+                            hasMemberPanel)) {
+                      fetchedSites.add(SiteModel.fromFirestore(gData, gId));
+                    }
+                  }
+                });
+
+                fetchedSites.sort(
+                  (a, b) => a.groupOrder.compareTo(b.groupOrder),
+                );
+              }
+
+              setState(() {
+                _sites = [
+                  const SiteModel(
+                    groupId: 'all',
+                    groupName: 'All Sites',
+                    groupOrder: 0,
+                  ),
+                  ...fetchedSites,
+                ];
+
+                _sitePanelIds = fetchedSitePanelIds;
+                _allPanelIds = fetchedAllPanelIds.toSet().toList();
+                _tariffRate = dynamicTariff;
+                _totalSystemKw = dynamicSystemKw;
+
+                _siteOutputs = calculatedOutputs;
+                _dailyOverview = fetchedDailyOverview;
+                _weeklyOverview = fetchedWeeklyOverview;
+                _annualOverview = fetchedAnnualOverview;
+
+                if (widget.initialSiteId != null) {
+                  final matched = _sites.firstWhere(
+                    (s) => s.groupId == widget.initialSiteId,
+                    orElse: () => _selectedSite,
+                  );
+                  _selectedSite = matched;
+                }
+
+                _isLoadingSites = false;
+              });
+
+              _listenToFirestoreAnalytics(forceResubscribe: forceResubscribe);
+            },
+            onError: (e) {
+              debugPrint('Error listening to Firestore sites: $e');
+              if (mounted) {
+                setState(() => _isLoadingSites = false);
+                _listenToFirestoreAnalytics(forceResubscribe: forceResubscribe);
+              }
+            },
           );
-          _selectedSite = matched;
-        }
-
-        _isLoadingSites = false;
-      });
-
-      // Chain analytics load after sites & panel IDs are completely resolved
-      _loadFirestoreAnalytics();
     } catch (e) {
       debugPrint('Error fetching Firestore sites: $e');
-      setState(() => _isLoadingSites = false);
-      _loadFirestoreAnalytics();
+      if (mounted) {
+        setState(() => _isLoadingSites = false);
+        _listenToFirestoreAnalytics(forceResubscribe: forceResubscribe);
+      }
     }
   }
 
-  /// Multi-target query that collects and merges panel and aggregator subcollections
-  Future<List<AnalyticsDocModel>> _fetchAnalyticsForSubcollection(
-    String subcollection,
-  ) async {
+  List<String> _resolveCandidateTargets() {
+    final activeSites = _sites.where((s) => s.groupId != 'all').toList();
+    if (activeSites.isEmpty) {
+      return [];
+    }
+
     List<String> candidateTargets = [];
 
     if (_selectedSite.groupId == 'all') {
@@ -470,64 +583,34 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
         candidateTargets.add('user_$currentUid');
       }
       candidateTargets.addAll(_allPanelIds);
-      for (final site in _sites) {
-        if (site.groupId != 'all') {
-          candidateTargets.add(site.groupId);
-        }
+      for (final site in activeSites) {
+        candidateTargets.add(site.groupId);
       }
-      candidateTargets.add('solar_system_01');
-      candidateTargets.add('panel_01');
     } else {
+      final isClaimedSite = activeSites.any(
+        (s) => s.groupId == _selectedSite.groupId,
+      );
+      if (!isClaimedSite) {
+        return [];
+      }
       candidateTargets.add(_selectedSite.groupId);
       final panels = _sitePanelIds[_selectedSite.groupId] ?? [];
       candidateTargets.addAll(panels);
-      candidateTargets.add('solar_system_01');
-      candidateTargets.add('panel_01');
     }
 
-    candidateTargets = candidateTargets.toSet().toList();
-    List<AnalyticsDocModel> allFetched = [];
+    final uniqueTargets = candidateTargets.toSet().toList()..sort();
+    return uniqueTargets;
+  }
 
-    for (final targetId in candidateTargets) {
-      try {
-        final snap = await FirebaseFirestore.instance
-            .collection('analytics')
-            .doc(targetId)
-            .collection(subcollection)
-            .get();
-
-        if (snap.docs.isNotEmpty) {
-          final docs = snap.docs
-              .map((doc) => AnalyticsDocModel.fromFirestore(doc.data(), doc.id))
-              .toList();
-          allFetched.addAll(docs);
-        }
-      } catch (e) {
-        debugPrint('Error fetching analytics for $targetId/$subcollection: $e');
-      }
+  List<AnalyticsDocModel> _mergeTargetDocs(
+    Map<String, List<AnalyticsDocModel>> perTargetDocs,
+  ) {
+    final List<AnalyticsDocModel> allFetched = [];
+    for (final docs in perTargetDocs.values) {
+      allFetched.addAll(docs);
     }
 
-    if (allFetched.isEmpty && _selectedSite.groupId != 'all') {
-      for (final pId in _allPanelIds) {
-        try {
-          final snap = await FirebaseFirestore.instance
-              .collection('analytics')
-              .doc(pId)
-              .collection(subcollection)
-              .get();
-          if (snap.docs.isNotEmpty) {
-            allFetched.addAll(
-              snap.docs.map(
-                (doc) => AnalyticsDocModel.fromFirestore(doc.data(), doc.id),
-              ),
-            );
-          }
-        } catch (_) {}
-      }
-    }
-
-    // Merge multiple documents sharing the same date/bucket ID safely
-    Map<String, AnalyticsDocModel> mergedMap = {};
+    final Map<String, AnalyticsDocModel> mergedMap = {};
     for (final doc in allFetched) {
       if (!mergedMap.containsKey(doc.id)) {
         mergedMap[doc.id] = doc;
@@ -551,57 +634,137 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
     return mergedList;
   }
 
-  Future<void> _loadFirestoreAnalytics() async {
-    setState(() => _isLoadingReadings = true);
+  void _listenToFirestoreAnalytics({bool forceResubscribe = false}) {
+    final targets = _resolveCandidateTargets();
+    final signature = '${_selectedSite.groupId}|${targets.join(",")}';
 
-    try {
-      final String? currentUid = FirebaseAuth.instance.currentUser?.uid;
-
-      try {
-        final statusDoc = await FirebaseFirestore.instance
-            .collection('system_status')
-            .doc('current')
-            .get();
-
-        if (statusDoc.exists) {
-          final data = statusDoc.data();
-          if (data != null && data.containsKey('panels')) {
-            final panels = data['panels'] as Map<String, dynamic>? ?? {};
-            double kwSum = 0.0;
-            panels.forEach((_, pData) {
-              if (pData is Map<String, dynamic>) {
-                final pOwner = pData['owner_uid'] ?? pData['ownerUid'];
-                if (currentUid == null || pOwner == currentUid) {
-                  final meta = pData['metadata'] as Map<String, dynamic>?;
-                  if (meta != null && meta.containsKey('rated_power_w')) {
-                    kwSum +=
-                        max(0.0, (meta['rated_power_w'] as num).toDouble()) /
-                        1000.0;
-                  }
-                }
-              }
-            });
-            if (kwSum > 0) _totalSystemKw = kwSum;
-          }
-        }
-      } catch (e) {
-        debugPrint('Error fetching system capacity: $e');
-      }
-
-      final fetchedDaily = await _fetchAnalyticsForSubcollection('daily');
-      final fetchedWeekly = await _fetchAnalyticsForSubcollection('weekly');
-      final fetchedAnnual = await _fetchAnalyticsForSubcollection('annually');
-
-      setState(() {
-        _dailyDocs = fetchedDaily;
-        _weeklyDocs = fetchedWeekly;
-        _annualDocs = fetchedAnnual;
-        _isLoadingReadings = false;
-      });
-    } catch (e) {
-      debugPrint('Error fetching Firestore analytics: $e');
-      setState(() => _isLoadingReadings = false);
+    if (!forceResubscribe && signature == _lastSubscribedSignature) {
+      return;
     }
+    _lastSubscribedSignature = signature;
+
+    for (final sub in _analyticsSubscriptions) {
+      sub.cancel();
+    }
+    _analyticsSubscriptions.clear();
+
+    if (targets.isEmpty) {
+      setState(() {
+        _dailyDocs = [];
+        _weeklyDocs = [];
+        _annualDocs = [];
+        _isLoadingReadings = false;
+        _hasInitializedPage = false;
+      });
+      return;
+    }
+
+    setState(() {
+      _isLoadingReadings = true;
+      _hasInitializedPage = false;
+    });
+
+    final Map<String, List<AnalyticsDocModel>> dailyByTarget = {};
+    final Map<String, List<AnalyticsDocModel>> weeklyByTarget = {};
+    final Map<String, List<AnalyticsDocModel>> annualByTarget = {};
+
+    int receivedInitialStreams = 0;
+    final int totalStreams = targets.length * 3;
+
+    void attachSubcollectionStream(
+      String targetId,
+      String subcollection,
+      Map<String, List<AnalyticsDocModel>> bucketMap,
+      void Function(List<AnalyticsDocModel>) onMerged,
+    ) {
+      final sub = FirebaseFirestore.instance
+          .collection('analytics')
+          .doc(targetId)
+          .collection(subcollection)
+          .snapshots(includeMetadataChanges: false)
+          .listen(
+            (snap) {
+              if (!mounted) return;
+              bucketMap[targetId] = snap.docs
+                  .map(
+                    (doc) =>
+                        AnalyticsDocModel.fromFirestore(doc.data(), doc.id),
+                  )
+                  .toList();
+              receivedInitialStreams++;
+              final merged = _mergeTargetDocs(bucketMap);
+              onMerged(merged);
+            },
+            onError: (e) {
+              debugPrint(
+                'Error streaming analytics for $targetId/$subcollection: $e',
+              );
+              receivedInitialStreams++;
+              if (mounted && receivedInitialStreams >= totalStreams) {
+                setState(() => _isLoadingReadings = false);
+              }
+            },
+          );
+      _analyticsSubscriptions.add(sub);
+    }
+
+    for (final targetId in targets) {
+      attachSubcollectionStream(targetId, 'daily', dailyByTarget, (merged) {
+        if (!mounted) return;
+        setState(() {
+          _dailyDocs = merged;
+          if (receivedInitialStreams >= targets.length || merged.isNotEmpty) {
+            _isLoadingReadings = false;
+          }
+        });
+        _jumpToLatestPageIfNeeded();
+      });
+
+      attachSubcollectionStream(targetId, 'weekly', weeklyByTarget, (merged) {
+        if (!mounted) return;
+        setState(() {
+          _weeklyDocs = merged;
+          if (receivedInitialStreams >= totalStreams) {
+            _isLoadingReadings = false;
+          }
+        });
+        _jumpToLatestPageIfNeeded();
+      });
+
+      attachSubcollectionStream(targetId, 'annually', annualByTarget, (merged) {
+        if (!mounted) return;
+        setState(() {
+          _annualDocs = merged;
+          if (receivedInitialStreams >= totalStreams) {
+            _isLoadingReadings = false;
+          }
+        });
+        _jumpToLatestPageIfNeeded();
+      });
+    }
+  }
+
+  void _jumpToLatestPageIfNeeded() {
+    final records = _buildRecordsForTimeframe(_selectedTimeframe);
+    if (records.isEmpty || _hasInitializedPage) return;
+
+    int targetPage = 0;
+    if (_selectedTimeframe == 0 || _selectedTimeframe == 1) {
+      targetPage = records.length - 1;
+    } else if (_selectedTimeframe == 2 && records.length > 1) {
+      targetPage = 1;
+    }
+
+    _hasInitializedPage = true;
+    setState(() {
+      _activePageIndex = targetPage;
+    });
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _pageController.hasClients && _pageController.positions.length == 1) {
+        _pageController.jumpToPage(targetPage);
+      }
+    });
   }
 
   double get _currentYearTotalPower {
@@ -642,9 +805,20 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
   List<AnalyticsRecord> _buildDailyRecords() {
     if (_dailyDocs.isEmpty) return [];
 
-    final recent7 = _dailyDocs.length > 7
-        ? _dailyDocs.sublist(_dailyDocs.length - 7)
-        : _dailyDocs;
+    final now = _latestDate;
+    final todayStr = _formatLocalDate(now);
+    final yesterdayStr = _formatLocalDate(
+      now.subtract(const Duration(days: 1)),
+    );
+
+    final validDocs = _dailyDocs
+        .where((d) => d.id.compareTo(todayStr) <= 0)
+        .toList();
+    final sourceDocs = validDocs.isNotEmpty ? validDocs : _dailyDocs;
+
+    final recent7 = sourceDocs.length > 7
+        ? sourceDocs.sublist(sourceDocs.length - 7)
+        : sourceDocs;
 
     final timeBuckets = ['6AM', '9AM', '12NN', '3PM', '6PM'];
     final expectedBucketMax = _totalSystemKw > 0
@@ -678,9 +852,9 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
       }).toList();
 
       String titleText = doc.title;
-      if (index == recent7.length - 1) {
+      if (doc.id == todayStr) {
         titleText = '${doc.title} (Today)';
-      } else if (index == recent7.length - 2) {
+      } else if (doc.id == yesterdayStr) {
         titleText = '${doc.title} (Yesterday)';
       }
 
@@ -850,7 +1024,7 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
     if (_selectedTimeframe != newTimeframe) {
       final records = _buildRecordsForTimeframe(newTimeframe);
       int targetPage = 0;
-      if (newTimeframe == 0) {
+      if (newTimeframe == 0 || newTimeframe == 1) {
         targetPage = records.isNotEmpty ? records.length - 1 : 0;
       }
       if (newTimeframe == 2 && records.length > 1) {
@@ -861,6 +1035,7 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
       setState(() {
         _selectedTimeframe = newTimeframe;
         _activePageIndex = targetPage;
+        _hasInitializedPage = records.isNotEmpty;
         _pageController = PageController(initialPage: targetPage);
       });
 
@@ -880,7 +1055,112 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
     }
   }
 
+  DateTime? _parseFirestoreTimestamp(dynamic rawTs) {
+    if (rawTs == null) return null;
+    if (rawTs is Timestamp) return rawTs.toDate();
+    if (rawTs is String && rawTs.isNotEmpty) {
+      return DateTime.tryParse(rawTs);
+    }
+    return null;
+  }
+
+  Future<bool> _showReplaceLinkConfirmationDialog(
+    BuildContext modalContext,
+    bool isAlreadyReady,
+  ) async {
+    final result = await showDialog<bool>(
+      context: modalContext,
+      builder: (dialogCtx) {
+        return AlertDialog(
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(20),
+          ),
+          title: const Row(
+            children: [
+              Icon(Icons.warning_amber_rounded, color: accentOrange),
+              SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Create Another Link?',
+                  style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
+                ),
+              ),
+            ],
+          ),
+          content: Text(
+            isAlreadyReady
+                ? 'A temporary download link is currently active. Creating a new link will delete the previous link and start a new request. Do you want to continue?'
+                : 'A download link request is already in progress. Creating another request will cancel and delete the previous request. Do you want to continue?',
+            style: const TextStyle(fontSize: 13.5, height: 1.45),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogCtx, false),
+              child: const Text(
+                'Cancel',
+                style: TextStyle(
+                  color: Colors.black54,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: darkGreen,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12),
+                ),
+              ),
+              onPressed: () => Navigator.pop(dialogCtx, true),
+              child: const Text(
+                'Yes, Create New Link',
+                style: TextStyle(
+                  color: Colors.white,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+            ),
+          ],
+        );
+      },
+    );
+    return result == true;
+  }
+
+  Future<void> _deletePreviousExportRequest(
+    String siteId,
+    String? docId,
+  ) async {
+    if (mounted) {
+      setState(() {
+        _activeExportRequestIds.remove(siteId);
+        _pendingSubmittedAtBySite.remove(siteId);
+      });
+    } else {
+      _activeExportRequestIds.remove(siteId);
+      _pendingSubmittedAtBySite.remove(siteId);
+    }
+
+    if (docId != null && docId.isNotEmpty) {
+      try {
+        await FirebaseFirestore.instance
+            .collection('export_requests')
+            .doc(docId)
+            .delete()
+            .timeout(const Duration(seconds: 8));
+      } catch (e) {
+        debugPrint('Error deleting previous export request $docId: $e');
+      }
+    }
+  }
+
   void _showExportCsvModal() {
+    if (_selectedSite.groupId == 'all') return;
+
+    final String targetSiteId = _selectedSite.groupId;
+    final String targetSiteName = _selectedSite.groupName;
+    final String currentUid = FirebaseAuth.instance.currentUser?.uid ?? '';
+
     int rangeType = 0; // 0: Year, 1: Day, 2: Exact Time Range
     int selectedYear = _latestDate.year;
     DateTime selectedDay = _latestDate;
@@ -893,9 +1173,10 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
       context: context,
       backgroundColor: Colors.transparent,
       isScrollControlled: true,
-      builder: (context) {
+      isDismissible: true,
+      builder: (modalContext) {
         return StatefulBuilder(
-          builder: (context, setModalState) {
+          builder: (modalContext, setModalState) {
             final startDateTime = DateTime(
               startDate.year,
               startDate.month,
@@ -911,369 +1192,814 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
               endTime.minute,
             );
 
-            return Container(
-              decoration: const BoxDecoration(
-                color: pageBg,
-                borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
-              ),
-              padding: EdgeInsets.only(
-                left: 24,
-                right: 24,
-                top: 20,
-                bottom: MediaQuery.of(context).viewInsets.bottom + 20,
-              ),
-              child: SingleChildScrollView(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Center(
-                      child: Container(
-                        width: 40,
-                        height: 4,
-                        decoration: BoxDecoration(
-                          color: Colors.black26,
-                          borderRadius: BorderRadius.circular(2),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 16),
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        const Text(
-                          'Export Data as CSV',
-                          style: TextStyle(
-                            fontSize: 18,
-                            fontWeight: FontWeight.w800,
-                            color: Colors.black,
-                          ),
-                        ),
-                        IconButton(
-                          icon: const Icon(
-                            Icons.close_rounded,
-                            color: Colors.black54,
-                          ),
-                          onPressed: () => Navigator.pop(context),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 12),
-                    const Text(
-                      'Select Range Type',
-                      style: TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w700,
-                        color: Colors.black87,
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    Row(
-                      children: [
-                        _buildRangeChoiceChip(
-                          label: 'Year',
-                          selected: rangeType == 0,
-                          onTap: () => setModalState(() => rangeType = 0),
-                        ),
-                        const SizedBox(width: 8),
-                        _buildRangeChoiceChip(
-                          label: 'Day',
-                          selected: rangeType == 1,
-                          onTap: () => setModalState(() => rangeType = 1),
-                        ),
-                        const SizedBox(width: 8),
-                        _buildRangeChoiceChip(
-                          label: 'Exact Time',
-                          selected: rangeType == 2,
-                          onTap: () => setModalState(() => rangeType = 2),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 16),
+            final String? trackedDocId =
+                _activeExportRequestIds[targetSiteId];
 
-                    if (rangeType == 0) ...[
-                      const Text(
-                        'Select Year',
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                          color: Colors.black54,
+            // Listen directly to the tracked document ID when known; otherwise query by aggregator_id
+            final Stream<DocumentSnapshot<Map<String, dynamic>>>?
+                trackedDocStream = trackedDocId != null
+                    ? FirebaseFirestore.instance
+                        .collection('export_requests')
+                        .doc(trackedDocId)
+                        .snapshots(includeMetadataChanges: true)
+                    : null;
+
+            final Stream<QuerySnapshot<Map<String, dynamic>>> siteExportStream =
+                FirebaseFirestore.instance
+                    .collection('export_requests')
+                    .where('aggregator_id', isEqualTo: targetSiteId)
+                    .snapshots(includeMetadataChanges: true);
+
+            Widget buildModalBody({
+              required String? resolvedDocId,
+              required Map<String, dynamic> activeData,
+              required bool hasDocSnapshot,
+            }) {
+              final bool isSubmittingLocal =
+                  _isSubmittingExportBySite[targetSiteId] ?? false;
+
+              final String? currentDocId =
+                  resolvedDocId ?? _activeExportRequestIds[targetSiteId];
+              final String status =
+                  activeData['status']?.toString() ??
+                  (currentDocId != null ? 'pending' : '');
+              final String downloadUrl =
+                  activeData['download_url']?.toString() ?? '';
+              final int recordCount =
+                  (activeData['record_count'] as num?)?.toInt() ?? 0;
+              final DateTime? createdAt =
+                  _parseFirestoreTimestamp(activeData['client_created_at']) ??
+                  _parseFirestoreTimestamp(activeData['created_at']);
+
+              final bool hasConfirmedLink =
+                  hasDocSnapshot &&
+                  status == 'completed' &&
+                  downloadUrl.isNotEmpty;
+                final bool isPendingRequest =
+                    isSubmittingLocal ||
+                    (currentDocId != null && !hasConfirmedLink);
+
+                String remainingMinutesLabel = '';
+                if (hasConfirmedLink && createdAt != null) {
+                  final expiresAt = createdAt.add(const Duration(hours: 1));
+                  final rem = expiresAt.difference(DateTime.now());
+                  if (!rem.isNegative) {
+                    final mins = rem.inMinutes.clamp(1, 60);
+                    remainingMinutesLabel = 'Expires in ${mins}m';
+                  }
+                }
+
+                Future<void> handleRequestButtonPressed() async {
+                  // Single active request / link guard: prompt confirmation before replacing
+                  if (hasConfirmedLink || isPendingRequest) {
+                    final confirmed = await _showReplaceLinkConfirmationDialog(
+                      modalContext,
+                      hasConfirmedLink,
+                    );
+                    if (!confirmed) return;
+
+                    await _deletePreviousExportRequest(
+                      targetSiteId,
+                      currentDocId,
+                    );
+                  }
+
+                  final String pendingDocId = FirebaseFirestore.instance
+                      .collection('export_requests')
+                      .doc()
+                      .id;
+
+                  if (mounted) {
+                    setState(() {
+                      _isSubmittingExportBySite[targetSiteId] = true;
+                      _activeExportRequestIds[targetSiteId] = pendingDocId;
+                      _pendingSubmittedAtBySite[targetSiteId] = DateTime.now();
+                    });
+                  }
+                  setModalState(() {});
+
+                  try {
+                    await _requestTempTxtExport(
+                      docId: pendingDocId,
+                      siteId: targetSiteId,
+                      siteName: targetSiteName,
+                      rangeType: rangeType,
+                      year: selectedYear,
+                      selectedDay: selectedDay,
+                      startDateTime: startDateTime,
+                      endDateTime: endDateTime,
+                    ).timeout(const Duration(seconds: 12));
+
+                    if (mounted) {
+                      setState(() {
+                        _isSubmittingExportBySite[targetSiteId] = false;
+                        _activeExportRequestIds[targetSiteId] = pendingDocId;
+                      });
+                    }
+                    setModalState(() {});
+                  } catch (e) {
+                    if (mounted) {
+                      setState(() {
+                        _isSubmittingExportBySite[targetSiteId] = false;
+                        _activeExportRequestIds.remove(targetSiteId);
+                        _pendingSubmittedAtBySite.remove(targetSiteId);
+                      });
+                    }
+                    setModalState(() {});
+                    if (modalContext.mounted) {
+                      ScaffoldMessenger.of(modalContext).showSnackBar(
+                        SnackBar(
+                          content: Text(
+                            'Failed to submit export request: $e',
+                          ),
+                          backgroundColor: Colors.redAccent,
                         ),
-                      ),
-                      const SizedBox(height: 6),
-                      Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 16),
-                        decoration: BoxDecoration(
-                          color: cardBg,
-                          borderRadius: BorderRadius.circular(16),
+                      );
+                    }
+                  }
+                }
+
+                return Container(
+                  decoration: const BoxDecoration(
+                    color: pageBg,
+                    borderRadius: BorderRadius.vertical(
+                      top: Radius.circular(28),
+                    ),
+                  ),
+                  padding: EdgeInsets.only(
+                    left: 24,
+                    right: 24,
+                    top: 20,
+                    bottom: MediaQuery.of(modalContext).viewInsets.bottom + 20,
+                  ),
+                  child: SingleChildScrollView(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Center(
+                          child: Container(
+                            width: 40,
+                            height: 4,
+                            decoration: BoxDecoration(
+                              color: Colors.black26,
+                              borderRadius: BorderRadius.circular(2),
+                            ),
+                          ),
                         ),
-                        child: DropdownButtonHideUnderline(
-                          child: DropdownButton<int>(
-                            value: selectedYear,
-                            isExpanded: true,
-                            items: List.generate(5, (index) {
-                              final y = _latestDate.year - index;
-                              return DropdownMenuItem(
-                                value: y,
-                                child: Text('$y'),
+                        const SizedBox(height: 16),
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  const Text(
+                                    'Export Telemetry as TXT',
+                                    style: TextStyle(
+                                      fontSize: 18,
+                                      fontWeight: FontWeight.w800,
+                                      color: Colors.black,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    'Aggregator: $targetSiteName',
+                                    style: const TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w600,
+                                      color: darkGreen,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            IconButton(
+                              icon: const Icon(
+                                Icons.close_rounded,
+                                color: Colors.black54,
+                              ),
+                              onPressed: () => Navigator.pop(modalContext),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 12),
+                        const Text(
+                          'Select Range Type',
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w700,
+                            color: Colors.black87,
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        Row(
+                          children: [
+                            _buildRangeChoiceChip(
+                              label: 'Year',
+                              selected: rangeType == 0,
+                              onTap: () => setModalState(() => rangeType = 0),
+                            ),
+                            const SizedBox(width: 8),
+                            _buildRangeChoiceChip(
+                              label: 'Day',
+                              selected: rangeType == 1,
+                              onTap: () => setModalState(() => rangeType = 1),
+                            ),
+                            const SizedBox(width: 8),
+                            _buildRangeChoiceChip(
+                              label: 'Exact Time',
+                              selected: rangeType == 2,
+                              onTap: () => setModalState(() => rangeType = 2),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 16),
+                        if (rangeType == 0) ...[
+                          const Text(
+                            'Select Year',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: Colors.black54,
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 16,
+                            ),
+                            decoration: BoxDecoration(
+                              color: cardBg,
+                              borderRadius: BorderRadius.circular(16),
+                            ),
+                            child: DropdownButtonHideUnderline(
+                              child: DropdownButton<int>(
+                                value: selectedYear,
+                                isExpanded: true,
+                                items: List.generate(5, (index) {
+                                  final y = _latestDate.year - index;
+                                  return DropdownMenuItem(
+                                    value: y,
+                                    child: Text('$y'),
+                                  );
+                                }),
+                                onChanged: (val) {
+                                  if (val != null) {
+                                    setModalState(() => selectedYear = val);
+                                  }
+                                },
+                              ),
+                            ),
+                          ),
+                        ] else if (rangeType == 1) ...[
+                          const Text(
+                            'Select Specific Date',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: Colors.black54,
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          InkWell(
+                            onTap: () async {
+                              final picked = await showDatePicker(
+                                context: modalContext,
+                                initialDate: selectedDay,
+                                firstDate: DateTime(2020),
+                                lastDate: DateTime(2030),
                               );
-                            }),
-                            onChanged: (val) {
-                              if (val != null) {
-                                setModalState(() => selectedYear = val);
+                              if (picked != null) {
+                                setModalState(() => selectedDay = picked);
                               }
                             },
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 16,
+                                vertical: 14,
+                              ),
+                              decoration: BoxDecoration(
+                                color: cardBg,
+                                borderRadius: BorderRadius.circular(16),
+                              ),
+                              child: Row(
+                                mainAxisAlignment:
+                                    MainAxisAlignment.spaceBetween,
+                                children: [
+                                  Text(
+                                    '${selectedDay.year}-${selectedDay.month.toString().padLeft(2, '0')}-${selectedDay.day.toString().padLeft(2, '0')}',
+                                    style: const TextStyle(
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                  const Icon(
+                                    Icons.calendar_today_rounded,
+                                    size: 18,
+                                    color: darkGreen,
+                                  ),
+                                ],
+                              ),
+                            ),
                           ),
-                        ),
-                      ),
-                    ] else if (rangeType == 1) ...[
-                      const Text(
-                        'Select Specific Date',
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                          color: Colors.black54,
-                        ),
-                      ),
-                      const SizedBox(height: 6),
-                      InkWell(
-                        onTap: () async {
-                          final picked = await showDatePicker(
-                            context: context,
-                            initialDate: selectedDay,
-                            firstDate: DateTime(2020),
-                            lastDate: DateTime(2030),
-                          );
-                          if (picked != null) {
-                            setModalState(() => selectedDay = picked);
-                          }
-                        },
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 16,
-                            vertical: 14,
+                        ] else ...[
+                          const Text(
+                            'Start Date & Exact Time',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: Colors.black54,
+                            ),
                           ),
-                          decoration: BoxDecoration(
-                            color: cardBg,
-                            borderRadius: BorderRadius.circular(16),
-                          ),
-                          child: Row(
-                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          const SizedBox(height: 6),
+                          Row(
                             children: [
-                              Text(
-                                '${selectedDay.year}-${selectedDay.month.toString().padLeft(2, '0')}-${selectedDay.day.toString().padLeft(2, '0')}',
-                                style: const TextStyle(
-                                  fontWeight: FontWeight.w700,
+                              Expanded(
+                                child: InkWell(
+                                  onTap: () async {
+                                    final picked = await showDatePicker(
+                                      context: modalContext,
+                                      initialDate: startDate,
+                                      firstDate: DateTime(2020),
+                                      lastDate: DateTime(2030),
+                                    );
+                                    if (picked != null) {
+                                      setModalState(() => startDate = picked);
+                                    }
+                                  },
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 12,
+                                      vertical: 12,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: cardBg,
+                                      borderRadius: BorderRadius.circular(12),
+                                    ),
+                                    child: Text(
+                                      '${startDate.year}-${startDate.month.toString().padLeft(2, '0')}-${startDate.day.toString().padLeft(2, '0')}',
+                                      style: const TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.bold,
+                                      ),
+                                    ),
+                                  ),
                                 ),
                               ),
-                              const Icon(
-                                Icons.calendar_today_rounded,
-                                size: 18,
-                                color: darkGreen,
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: InkWell(
+                                  onTap: () async {
+                                    final picked = await showTimePicker(
+                                      context: modalContext,
+                                      initialTime: startTime,
+                                    );
+                                    if (picked != null) {
+                                      setModalState(() => startTime = picked);
+                                    }
+                                  },
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 12,
+                                      vertical: 12,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: cardBg,
+                                      borderRadius: BorderRadius.circular(12),
+                                    ),
+                                    child: Text(
+                                      startTime.format(modalContext),
+                                      style: const TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.bold,
+                                      ),
+                                    ),
+                                  ),
+                                ),
                               ),
                             ],
                           ),
-                        ),
-                      ),
-                    ] else ...[
-                      const Text(
-                        'Start Date & Exact Time',
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                          color: Colors.black54,
-                        ),
-                      ),
-                      const SizedBox(height: 6),
-                      Row(
-                        children: [
-                          Expanded(
-                            child: InkWell(
-                              onTap: () async {
-                                final picked = await showDatePicker(
-                                  context: context,
-                                  initialDate: startDate,
-                                  firstDate: DateTime(2020),
-                                  lastDate: DateTime(2030),
-                                );
-                                if (picked != null) {
-                                  setModalState(() => startDate = picked);
-                                }
-                              },
-                              child: Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 12,
-                                  vertical: 12,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: cardBg,
-                                  borderRadius: BorderRadius.circular(12),
-                                ),
-                                child: Text(
-                                  '${startDate.year}-${startDate.month.toString().padLeft(2, '0')}-${startDate.day.toString().padLeft(2, '0')}',
-                                  style: const TextStyle(
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.bold,
-                                  ),
-                                ),
-                              ),
+                          const SizedBox(height: 12),
+                          const Text(
+                            'End Date & Exact Time',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: Colors.black54,
                             ),
                           ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: InkWell(
-                              onTap: () async {
-                                final picked = await showTimePicker(
-                                  context: context,
-                                  initialTime: startTime,
-                                );
-                                if (picked != null) {
-                                  setModalState(() => startTime = picked);
-                                }
-                              },
-                              child: Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 12,
-                                  vertical: 12,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: cardBg,
-                                  borderRadius: BorderRadius.circular(12),
-                                ),
-                                child: Text(
-                                  startTime.format(context),
-                                  style: const TextStyle(
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.bold,
+                          const SizedBox(height: 6),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: InkWell(
+                                  onTap: () async {
+                                    final picked = await showDatePicker(
+                                      context: modalContext,
+                                      initialDate: endDate,
+                                      firstDate: DateTime(2020),
+                                      lastDate: DateTime(2030),
+                                    );
+                                    if (picked != null) {
+                                      setModalState(() => endDate = picked);
+                                    }
+                                  },
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 12,
+                                      vertical: 12,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: cardBg,
+                                      borderRadius: BorderRadius.circular(12),
+                                    ),
+                                    child: Text(
+                                      '${endDate.year}-${endDate.month.toString().padLeft(2, '0')}-${endDate.day.toString().padLeft(2, '0')}',
+                                      style: const TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.bold,
+                                      ),
+                                    ),
                                   ),
                                 ),
                               ),
-                            ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: InkWell(
+                                  onTap: () async {
+                                    final picked = await showTimePicker(
+                                      context: modalContext,
+                                      initialTime: endTime,
+                                    );
+                                    if (picked != null) {
+                                      setModalState(() => endTime = picked);
+                                    }
+                                  },
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 12,
+                                      vertical: 12,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: cardBg,
+                                      borderRadius: BorderRadius.circular(12),
+                                    ),
+                                    child: Text(
+                                      endTime.format(modalContext),
+                                      style: const TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.bold,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ],
                           ),
                         ],
-                      ),
-                      const SizedBox(height: 12),
-                      const Text(
-                        'End Date & Exact Time',
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                          color: Colors.black54,
-                        ),
-                      ),
-                      const SizedBox(height: 6),
-                      Row(
-                        children: [
-                          Expanded(
-                            child: InkWell(
-                              onTap: () async {
-                                final picked = await showDatePicker(
-                                  context: context,
-                                  initialDate: endDate,
-                                  firstDate: DateTime(2020),
-                                  lastDate: DateTime(2030),
-                                );
-                                if (picked != null) {
-                                  setModalState(() => endDate = picked);
-                                }
-                              },
-                              child: Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 12,
-                                  vertical: 12,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: cardBg,
-                                  borderRadius: BorderRadius.circular(12),
-                                ),
-                                child: Text(
-                                  '${endDate.year}-${endDate.month.toString().padLeft(2, '0')}-${endDate.day.toString().padLeft(2, '0')}',
-                                  style: const TextStyle(
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.bold,
-                                  ),
-                                ),
+                        const SizedBox(height: 20),
+
+                        // Requested download link card + Copy button placed ABOVE the Request TXT button
+                        if (hasConfirmedLink) ...[
+                          Container(
+                            width: double.infinity,
+                            padding: const EdgeInsets.all(14),
+                            decoration: BoxDecoration(
+                              color: Colors.white,
+                              borderRadius: BorderRadius.circular(16),
+                              border: Border.all(
+                                color: darkGreen.withOpacity(0.35),
                               ),
                             ),
-                          ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: InkWell(
-                              onTap: () async {
-                                final picked = await showTimePicker(
-                                  context: context,
-                                  initialTime: endTime,
-                                );
-                                if (picked != null) {
-                                  setModalState(() => endTime = picked);
-                                }
-                              },
-                              child: Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 12,
-                                  vertical: 12,
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  mainAxisAlignment:
+                                      MainAxisAlignment.spaceBetween,
+                                  children: [
+                                    Row(
+                                      children: [
+                                        const Icon(
+                                          Icons.check_circle_rounded,
+                                          size: 16,
+                                          color: darkGreen,
+                                        ),
+                                        const SizedBox(width: 6),
+                                        Text(
+                                          'Download Link Ready ($recordCount rows)',
+                                          style: const TextStyle(
+                                            fontSize: 12,
+                                            fontWeight: FontWeight.w800,
+                                            color: darkGreen,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                    if (remainingMinutesLabel.isNotEmpty)
+                                      Text(
+                                        remainingMinutesLabel,
+                                        style: const TextStyle(
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.w600,
+                                          color: Colors.black54,
+                                        ),
+                                      ),
+                                  ],
                                 ),
-                                decoration: BoxDecoration(
-                                  color: cardBg,
-                                  borderRadius: BorderRadius.circular(12),
-                                ),
-                                child: Text(
-                                  endTime.format(context),
-                                  style: const TextStyle(
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.bold,
+                                const SizedBox(height: 10),
+                                Container(
+                                  width: double.infinity,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 12,
+                                    vertical: 10,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: cardBg,
+                                    borderRadius: BorderRadius.circular(12),
+                                  ),
+                                  child: Row(
+                                    children: [
+                                      Expanded(
+                                        child: SelectableText(
+                                          downloadUrl,
+                                          style: const TextStyle(
+                                            fontSize: 12,
+                                            fontWeight: FontWeight.w700,
+                                            color: darkGreen,
+                                          ),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 8),
+                                      ElevatedButton.icon(
+                                        style: ElevatedButton.styleFrom(
+                                          backgroundColor: darkGreen,
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 12,
+                                            vertical: 8,
+                                          ),
+                                          minimumSize: Size.zero,
+                                          tapTargetSize:
+                                              MaterialTapTargetSize.shrinkWrap,
+                                          shape: RoundedRectangleBorder(
+                                            borderRadius: BorderRadius.circular(
+                                              10,
+                                            ),
+                                          ),
+                                        ),
+                                        icon: const Icon(
+                                          Icons.copy_rounded,
+                                          size: 14,
+                                          color: Colors.white,
+                                        ),
+                                        label: const Text(
+                                          'Copy',
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            fontWeight: FontWeight.bold,
+                                            color: Colors.white,
+                                          ),
+                                        ),
+                                        onPressed: () {
+                                          Clipboard.setData(
+                                            ClipboardData(text: downloadUrl),
+                                          );
+                                          ScaffoldMessenger.of(
+                                            modalContext,
+                                          ).showSnackBar(
+                                            const SnackBar(
+                                              content: Text(
+                                                'Download link copied to clipboard!',
+                                              ),
+                                              backgroundColor: darkGreen,
+                                              duration: Duration(seconds: 2),
+                                            ),
+                                          );
+                                        },
+                                      ),
+                                    ],
                                   ),
                                 ),
-                              ),
+                              ],
                             ),
                           ),
+                          const SizedBox(height: 14),
                         ],
-                      ),
-                    ],
-                    const SizedBox(height: 24),
-                    SizedBox(
-                      width: double.infinity,
-                      height: 50,
-                      child: ElevatedButton.icon(
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: darkGreen,
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(16),
+
+                        SizedBox(
+                          width: double.infinity,
+                          height: 50,
+                          child: ElevatedButton.icon(
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: isPendingRequest
+                                  ? Colors.grey.shade400
+                                  : darkGreen,
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(16),
+                              ),
+                            ),
+                            icon: isPendingRequest
+                                ? const SizedBox(
+                                    width: 18,
+                                    height: 18,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      color: Colors.white,
+                                    ),
+                                  )
+                                : const Icon(
+                                    Icons.download_rounded,
+                                    color: Colors.white,
+                                  ),
+                            label: Text(
+                              isPendingRequest
+                                  ? 'Preparing Download Link...'
+                                  : 'Request TXT Download Link',
+                              style: const TextStyle(
+                                fontSize: 15,
+                                fontWeight: FontWeight.bold,
+                                color: Colors.white,
+                              ),
+                            ),
+                            onPressed: handleRequestButtonPressed,
                           ),
                         ),
-                        icon: const Icon(
-                          Icons.download_rounded,
-                          color: Colors.white,
-                        ),
-                        label: const Text(
-                          'Generate & Export CSV',
-                          style: TextStyle(
-                            fontSize: 15,
-                            fontWeight: FontWeight.bold,
-                            color: Colors.white,
-                          ),
-                        ),
-                        onPressed: () {
-                          Navigator.pop(context);
-                          _generateAndExportCsv(
-                            rangeType: rangeType,
-                            year: selectedYear,
-                            selectedDay: selectedDay,
-                            startDateTime: startDateTime,
-                            endDateTime: endDateTime,
-                          );
-                        },
-                      ),
+                        const SizedBox(height: 12),
+                      ],
                     ),
-                    const SizedBox(height: 12),
-                  ],
-                ),
-              ),
+                  ),
+                );
+            }
+
+            if (trackedDocStream != null) {
+              return StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
+                stream: trackedDocStream,
+                builder: (context, docSnap) {
+                  if (docSnap.hasError) {
+                    debugPrint('Tracked export doc stream error: ${docSnap.error}');
+                  }
+
+                  String? resolvedDocId;
+                  Map<String, dynamic> activeData = {};
+                  bool hasDocSnapshot = false;
+
+                  if (docSnap.hasData && docSnap.data!.exists) {
+                    final cData = docSnap.data!.data() ?? {};
+                    final createdAt =
+                        _parseFirestoreTimestamp(cData['client_created_at']) ??
+                        _parseFirestoreTimestamp(cData['created_at']);
+                    final status = cData['status']?.toString() ?? 'pending';
+
+                    final bool isExpired =
+                        createdAt != null &&
+                        DateTime.now().difference(createdAt) >=
+                            const Duration(hours: 1);
+
+                    if (isExpired) {
+                      Future.microtask(() {
+                        _deletePreviousExportRequest(
+                          targetSiteId,
+                          docSnap.data!.id,
+                        );
+                      });
+                    } else if (status != 'failed') {
+                      resolvedDocId = docSnap.data!.id;
+                      activeData = cData;
+                      hasDocSnapshot = true;
+                    }
+                  } else if (docSnap.hasData &&
+                      !docSnap.data!.exists &&
+                      !docSnap.data!.metadata.isFromCache &&
+                      docSnap.connectionState == ConnectionState.active) {
+                    final submittedAt = _pendingSubmittedAtBySite[targetSiteId];
+                    final bool pastGraceWindow =
+                        submittedAt == null ||
+                        DateTime.now().difference(submittedAt) >
+                            const Duration(seconds: 5);
+                    if (pastGraceWindow) {
+                      _activeExportRequestIds.remove(targetSiteId);
+                      _pendingSubmittedAtBySite.remove(targetSiteId);
+                    }
+                  }
+
+                  return buildModalBody(
+                    resolvedDocId: resolvedDocId,
+                    activeData: activeData,
+                    hasDocSnapshot: hasDocSnapshot,
+                  );
+                },
+              );
+            }
+
+            return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+              stream: siteExportStream,
+              builder: (context, snap) {
+                String? resolvedDocId;
+                Map<String, dynamic> activeData = {};
+                bool hasDocSnapshot = false;
+
+                if (snap.hasError) {
+                  debugPrint('Export request stream error: ${snap.error}');
+                }
+
+                if (snap.hasData && snap.data!.docs.isNotEmpty) {
+                  final docs = snap.data!.docs.where((d) {
+                    final dMap = d.data();
+                    final owner = dMap['owner_uid']?.toString() ?? '';
+                    return currentUid.isEmpty ||
+                        owner.isEmpty ||
+                        owner == currentUid;
+                  }).toList();
+
+                  docs.sort((a, b) {
+                    final aMap = a.data();
+                    final bMap = b.data();
+                    final aDt =
+                        _parseFirestoreTimestamp(aMap['client_created_at']) ??
+                        _parseFirestoreTimestamp(aMap['created_at']) ??
+                        DateTime.now();
+                    final bDt =
+                        _parseFirestoreTimestamp(bMap['client_created_at']) ??
+                        _parseFirestoreTimestamp(bMap['created_at']) ??
+                        DateTime.now();
+                    return bDt.compareTo(aDt);
+                  });
+
+                  if (docs.isNotEmpty) {
+                    final candidate = docs.first;
+                    final cData = candidate.data();
+                    final createdAt =
+                        _parseFirestoreTimestamp(cData['client_created_at']) ??
+                        _parseFirestoreTimestamp(cData['created_at']);
+                    final status = cData['status']?.toString() ?? 'pending';
+
+                    final bool isExpired =
+                        createdAt != null &&
+                        DateTime.now().difference(createdAt) >=
+                            const Duration(hours: 1);
+
+                    if (isExpired) {
+                      Future.microtask(() {
+                        _deletePreviousExportRequest(
+                          targetSiteId,
+                          candidate.id,
+                        );
+                      });
+                    } else if (status != 'failed') {
+                      resolvedDocId = candidate.id;
+                      activeData = cData;
+                      hasDocSnapshot = true;
+                      _activeExportRequestIds[targetSiteId] = candidate.id;
+                    }
+                  }
+                }
+
+                return buildModalBody(
+                  resolvedDocId: resolvedDocId,
+                  activeData: activeData,
+                  hasDocSnapshot: hasDocSnapshot,
+                );
+              },
             );
           },
         );
       },
     );
+  }
+
+  Future<String?> _requestTempTxtExport({
+    required String docId,
+    required String siteId,
+    required String siteName,
+    required int rangeType,
+    required int year,
+    required DateTime selectedDay,
+    required DateTime startDateTime,
+    required DateTime endDateTime,
+  }) async {
+    final uid = FirebaseAuth.instance.currentUser?.uid ?? '';
+    final dayStr =
+        '${selectedDay.year}-${selectedDay.month.toString().padLeft(2, '0')}-${selectedDay.day.toString().padLeft(2, '0')}';
+
+    await FirebaseFirestore.instance
+        .collection('export_requests')
+        .doc(docId)
+        .set({
+          'status': 'pending',
+          'owner_uid': uid,
+          'aggregator_id': siteId,
+          'site_id': siteId,
+          'site_name': siteName,
+          'range_type': rangeType,
+          'year': year,
+          'selected_day': dayStr,
+          'start_datetime': startDateTime.toIso8601String(),
+          'end_datetime': endDateTime.toIso8601String(),
+          'client_created_at': DateTime.now().toUtc().toIso8601String(),
+          'created_at': FieldValue.serverTimestamp(),
+        });
+    return docId;
   }
 
   Widget _buildRangeChoiceChip({
@@ -1304,273 +2030,6 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
           ),
         ),
       ),
-    );
-  }
-
-  void _generateAndExportCsv({
-    required int rangeType,
-    required int year,
-    required DateTime selectedDay,
-    required DateTime startDateTime,
-    required DateTime endDateTime,
-  }) {
-    List<List<String>> csvRows = [
-      [
-        'Timestamp / Date',
-        'Site ID',
-        'Site Name',
-        'Timeframe / Bucket',
-        'Energy Output (kWh)',
-        'Est. Savings (PHP)',
-      ],
-    ];
-
-    final siteId = _selectedSite.groupId;
-    final siteName = _selectedSite.groupName;
-
-    if (rangeType == 0) {
-      final yearStr = '$year';
-      final yearDocs = _dailyDocs
-          .where((doc) => doc.id.startsWith(yearStr))
-          .toList();
-
-      if (yearDocs.isEmpty) {
-        for (var doc in _annualDocs) {
-          if (doc.id == yearStr) {
-            doc.bars.forEach((month, kwh) {
-              final safeKwh = max(0.0, kwh);
-              csvRows.add([
-                '$yearStr-$month',
-                siteId,
-                siteName,
-                'Monthly ($month)',
-                safeKwh.toStringAsFixed(2),
-                (safeKwh * _tariffRate).toStringAsFixed(2),
-              ]);
-            });
-            csvRows.add([
-              '$yearStr Total',
-              siteId,
-              siteName,
-              'Annual Total',
-              doc.totalKwh.toStringAsFixed(2),
-              (doc.totalKwh * _tariffRate).toStringAsFixed(2),
-            ]);
-          }
-        }
-      } else {
-        for (var doc in yearDocs) {
-          doc.bars.forEach((timeBucket, kwh) {
-            final safeKwh = max(0.0, kwh);
-            csvRows.add([
-              '${doc.id} $timeBucket',
-              siteId,
-              siteName,
-              timeBucket,
-              safeKwh.toStringAsFixed(2),
-              (safeKwh * _tariffRate).toStringAsFixed(2),
-            ]);
-          });
-          csvRows.add([
-            doc.id,
-            siteId,
-            siteName,
-            'Daily Total',
-            doc.totalKwh.toStringAsFixed(2),
-            (doc.totalKwh * _tariffRate).toStringAsFixed(2),
-          ]);
-        }
-      }
-    } else if (rangeType == 1) {
-      final dayStr =
-          '${selectedDay.year}-${selectedDay.month.toString().padLeft(2, '0')}-${selectedDay.day.toString().padLeft(2, '0')}';
-      final matchedDocs = _dailyDocs.where((doc) => doc.id == dayStr).toList();
-
-      if (matchedDocs.isNotEmpty) {
-        for (var doc in matchedDocs) {
-          doc.bars.forEach((timeBucket, kwh) {
-            final safeKwh = max(0.0, kwh);
-            csvRows.add([
-              '${doc.id} $timeBucket',
-              siteId,
-              siteName,
-              timeBucket,
-              safeKwh.toStringAsFixed(2),
-              (safeKwh * _tariffRate).toStringAsFixed(2),
-            ]);
-          });
-          csvRows.add([
-            doc.id,
-            siteId,
-            siteName,
-            'Daily Total',
-            doc.totalKwh.toStringAsFixed(2),
-            (doc.totalKwh * _tariffRate).toStringAsFixed(2),
-          ]);
-        }
-      } else {
-        csvRows.add([dayStr, siteId, siteName, 'Full Day', '0.00', '0.00']);
-      }
-    } else {
-      final bucketHourMap = {
-        '6AM': 6,
-        '9AM': 9,
-        '12NN': 12,
-        '3PM': 15,
-        '6PM': 18,
-      };
-
-      int matchCount = 0;
-      for (var doc in _dailyDocs) {
-        final docDate = DateTime.tryParse(doc.id);
-        if (docDate == null) continue;
-
-        doc.bars.forEach((bucket, kwh) {
-          final hour = bucketHourMap[bucket] ?? 12;
-          final bucketDt = DateTime(
-            docDate.year,
-            docDate.month,
-            docDate.day,
-            hour,
-          );
-
-          if ((bucketDt.isAfter(startDateTime) ||
-                  bucketDt.isAtSameMomentAs(startDateTime)) &&
-              (bucketDt.isBefore(endDateTime) ||
-                  bucketDt.isAtSameMomentAs(endDateTime))) {
-            matchCount++;
-            final safeKwh = max(0.0, kwh);
-            csvRows.add([
-              '${doc.id} $bucket',
-              siteId,
-              siteName,
-              bucket,
-              safeKwh.toStringAsFixed(2),
-              (safeKwh * _tariffRate).toStringAsFixed(2),
-            ]);
-          }
-        });
-      }
-
-      if (matchCount == 0) {
-        csvRows.add([
-          '${startDateTime.toString().split('.')[0]} to ${endDateTime.toString().split('.')[0]}',
-          siteId,
-          siteName,
-          'Custom Range',
-          '0.00',
-          '0.00',
-        ]);
-      }
-    }
-
-    final csvContent = csvRows
-        .map((row) {
-          return row
-              .map((cell) {
-                if (cell.contains(',') ||
-                    cell.contains('"') ||
-                    cell.contains('\n')) {
-                  return '"${cell.replaceAll('"', '""')}"';
-                }
-                return cell;
-              })
-              .join(',');
-        })
-        .join('\n');
-
-    _showCsvResultDialog(csvContent, csvRows.length - 1);
-  }
-
-  void _showCsvResultDialog(String csvContent, int recordCount) {
-    showDialog(
-      context: context,
-      builder: (context) {
-        return AlertDialog(
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(24),
-          ),
-          title: const Row(
-            children: [
-              Icon(Icons.check_circle_rounded, color: darkGreen),
-              SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  'CSV Export Ready',
-                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
-                ),
-              ),
-            ],
-          ),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                'Exported $recordCount record(s) for site: ${_selectedSite.groupName}',
-                style: const TextStyle(fontSize: 13, color: Colors.black87),
-              ),
-              const SizedBox(height: 12),
-              Container(
-                constraints: const BoxConstraints(maxHeight: 180),
-                width: double.maxFinite,
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: const Color(0xFF1E1E1E),
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                child: SingleChildScrollView(
-                  child: Text(
-                    csvContent,
-                    style: const TextStyle(
-                      fontFamily: 'monospace',
-                      fontSize: 10,
-                      color: Color(0xFF81C784),
-                    ),
-                  ),
-                ),
-              ),
-            ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text(
-                'Close',
-                style: TextStyle(color: Colors.black54),
-              ),
-            ),
-            ElevatedButton.icon(
-              style: ElevatedButton.styleFrom(
-                backgroundColor: darkGreen,
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(12),
-                ),
-              ),
-              icon: const Icon(
-                Icons.copy_rounded,
-                size: 16,
-                color: Colors.white,
-              ),
-              label: const Text(
-                'Copy CSV',
-                style: TextStyle(color: Colors.white),
-              ),
-              onPressed: () {
-                Clipboard.setData(ClipboardData(text: csvContent));
-                Navigator.pop(context);
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(
-                    content: Text('CSV copied to clipboard successfully!'),
-                    backgroundColor: darkGreen,
-                    duration: Duration(seconds: 2),
-                  ),
-                );
-              },
-            ),
-          ],
-        );
-      },
     );
   }
 
@@ -1676,7 +2135,7 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
                               _selectedSite = site;
                             });
                             Navigator.pop(context);
-                            _loadFirestoreAnalytics();
+                            _listenToFirestoreAnalytics(forceResubscribe: true);
                           },
                         ),
                       ),
@@ -1692,6 +2151,8 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
   }
 
   Widget _buildPortfolioHeader() {
+    final bool isSpecificAggregator = _selectedSite.groupId != 'all';
+
     return Row(
       mainAxisAlignment: MainAxisAlignment.spaceBetween,
       children: [
@@ -1705,32 +2166,37 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
                 color: Colors.black,
               ),
             ),
-            const SizedBox(width: 8),
-            InkWell(
-              onTap: _showExportCsvModal,
-              borderRadius: BorderRadius.circular(12),
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                decoration: BoxDecoration(
-                  color: darkGreen.withOpacity(0.12),
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                child: const Row(
-                  children: [
-                    Icon(Icons.download_rounded, size: 14, color: darkGreen),
-                    SizedBox(width: 4),
-                    Text(
-                      'CSV',
-                      style: TextStyle(
-                        fontSize: 11,
-                        fontWeight: FontWeight.bold,
-                        color: darkGreen,
+            if (isSpecificAggregator) ...[
+              const SizedBox(width: 8),
+              InkWell(
+                onTap: _showExportCsvModal,
+                borderRadius: BorderRadius.circular(12),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 4,
+                  ),
+                  decoration: BoxDecoration(
+                    color: darkGreen.withOpacity(0.12),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: const Row(
+                    children: [
+                      Icon(Icons.download_rounded, size: 14, color: darkGreen),
+                      SizedBox(width: 4),
+                      Text(
+                        'CSV',
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.bold,
+                          color: darkGreen,
+                        ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
-            ),
+            ],
           ],
         ),
         InkWell(
@@ -1787,6 +2253,7 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
     final currentYearSavings = currentYearPower * _tariffRate;
 
     final records = _buildRecordsForTimeframe(_selectedTimeframe);
+    final bool isSpecificAggregator = _selectedSite.groupId != 'all';
 
     return Scaffold(
       backgroundColor: pageBg,
@@ -1810,66 +2277,33 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
                 color: Colors.black,
               ),
             ),
-            GestureDetector(
-              onTap: _showExportCsvModal,
-              child: _buildCircularIcon(Icons.file_download_outlined),
-            ),
+            isSpecificAggregator
+                ? GestureDetector(
+                    onTap: _showExportCsvModal,
+                    child: _buildCircularIcon(Icons.file_download_outlined),
+                  )
+                : const SizedBox(width: 48, height: 48),
           ],
         ),
       ),
-      body: SingleChildScrollView(
-        padding: const EdgeInsets.symmetric(horizontal: 20.0, vertical: 12.0),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            _buildPortfolioHeader(),
-            const SizedBox(height: 12),
-            _buildPersistentKpiRow(
-              '${currentYearPower.toStringAsFixed(1)} kWh',
-              '₱ ${currentYearSavings.toStringAsFixed(1)}',
-            ),
-            const SizedBox(height: 20),
-            const Text(
-              'Energy Output Trend',
-              style: TextStyle(
-                fontSize: 18,
-                fontWeight: FontWeight.w800,
-                color: Colors.black,
+      body: RefreshIndicator(
+        color: darkGreen,
+        onRefresh: () => _loadFirestoreSites(forceResubscribe: true),
+        child: SingleChildScrollView(
+          physics: const AlwaysScrollableScrollPhysics(),
+          padding: const EdgeInsets.symmetric(horizontal: 20.0, vertical: 12.0),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              _buildPortfolioHeader(),
+              const SizedBox(height: 12),
+              _buildPersistentKpiRow(
+                '${currentYearPower.toStringAsFixed(1)} kWh',
+                '₱ ${currentYearSavings.toStringAsFixed(1)}',
               ),
-            ),
-            const SizedBox(height: 12),
-            AnimatedSwitcher(
-              duration: const Duration(milliseconds: 350),
-              switchInCurve: Curves.easeOutCubic,
-              switchOutCurve: Curves.easeInCubic,
-              child: _isLoadingReadings
-                  ? Container(
-                      key: const ValueKey('loading_chart_container'),
-                      height: 250,
-                      decoration: BoxDecoration(
-                        color: cardBg,
-                        borderRadius: BorderRadius.circular(28),
-                      ),
-                      child: const Center(
-                        child: CircularProgressIndicator(color: darkGreen),
-                      ),
-                    )
-                  : records.isEmpty
-                  ? Container(
-                      key: const ValueKey('empty_chart_container'),
-                      child: _buildEmptyChartCard(),
-                    )
-                  : Container(
-                      key: ValueKey<String>(
-                        'chart_${_selectedSite.groupId}_$_selectedTimeframe',
-                      ),
-                      child: _buildGraphCard(records),
-                    ),
-            ),
-            if (_selectedSite.groupId == 'all') ...[
-              const SizedBox(height: 24),
+              const SizedBox(height: 20),
               const Text(
-                'Output Overview',
+                'Energy Output Trend',
                 style: TextStyle(
                   fontSize: 18,
                   fontWeight: FontWeight.w800,
@@ -1877,10 +2311,50 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
                 ),
               ),
               const SizedBox(height: 12),
-              _buildOutputOverviewCard(),
+              AnimatedSwitcher(
+                duration: const Duration(milliseconds: 350),
+                switchInCurve: Curves.easeOutCubic,
+                switchOutCurve: Curves.easeInCubic,
+                child: _isLoadingReadings
+                    ? Container(
+                        key: const ValueKey('loading_chart_container'),
+                        height: 250,
+                        decoration: BoxDecoration(
+                          color: cardBg,
+                          borderRadius: BorderRadius.circular(28),
+                        ),
+                        child: const Center(
+                          child: CircularProgressIndicator(color: darkGreen),
+                        ),
+                      )
+                    : records.isEmpty
+                    ? Container(
+                        key: const ValueKey('empty_chart_container'),
+                        child: _buildEmptyChartCard(),
+                      )
+                    : Container(
+                        key: ValueKey<String>(
+                          'chart_${_selectedSite.groupId}_$_selectedTimeframe',
+                        ),
+                        child: _buildGraphCard(records),
+                      ),
+              ),
+              if (_selectedSite.groupId == 'all') ...[
+                const SizedBox(height: 24),
+                const Text(
+                  'Output Overview',
+                  style: TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.w800,
+                    color: Colors.black,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                _buildOutputOverviewCard(),
+              ],
+              const SizedBox(height: 32),
             ],
-            const SizedBox(height: 32),
-          ],
+          ),
         ),
       ),
     );
@@ -2322,20 +2796,16 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
         break;
     }
 
-    List<OverviewGroupItem> displayItems = [];
+    List<OverviewGroupItem> rawList = [];
 
     if (_selectedSite.groupId == 'all') {
-      if (currentOverview.isNotEmpty) {
-        displayItems = currentOverview.take(4).toList();
+      final nonAllSites = _sites.where((s) => s.groupId != 'all').toList();
+      if (nonAllSites.isEmpty) {
+        rawList = [];
+      } else if (currentOverview.isNotEmpty) {
+        rawList = List<OverviewGroupItem>.from(currentOverview);
       } else {
-        final nonAllSites = _sites.where((s) => s.groupId != 'all').toList();
-        final sortedSites = List<SiteModel>.from(nonAllSites)
-          ..sort(
-            (a, b) => (_siteOutputs[b.groupId] ?? 0.0).compareTo(
-              _siteOutputs[a.groupId] ?? 0.0,
-            ),
-          );
-        displayItems = sortedSites.take(4).map((s) {
+        rawList = nonAllSites.map((s) {
           return OverviewGroupItem(
             groupId: s.groupId,
             groupName: s.groupName,
@@ -2352,7 +2822,31 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
           kwh: max(0.0, _siteOutputs[_selectedSite.groupId] ?? 0.0),
         ),
       );
-      displayItems = [match];
+      rawList = [match];
+    }
+
+    // Rank items by highest output first
+    rawList.sort((a, b) => b.kwh.compareTo(a.kwh));
+
+    // Take top 3 highest rankers, sum remaining panels as 'Others'
+    List<OverviewGroupItem> displayItems = [];
+    if (rawList.length > 3) {
+      final top3 = rawList.sublist(0, 3);
+      final others = rawList.sublist(3);
+      final othersKwh = others.fold(
+        0.0,
+        (sum, item) => sum + max(0.0, item.kwh),
+      );
+      displayItems = [
+        ...top3,
+        OverviewGroupItem(
+          groupId: 'others',
+          groupName: 'Others',
+          kwh: othersKwh,
+        ),
+      ];
+    } else {
+      displayItems = rawList;
     }
 
     List<double> values = [];
@@ -2363,15 +2857,13 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
       totalOutput += safeKwh;
     }
 
-    if (totalOutput <= 0.0 &&
-        _currentYearTotalPower > 0.0 &&
-        displayItems.isNotEmpty) {
-      final share = _currentYearTotalPower / displayItems.length;
-      values = List.filled(displayItems.length, share);
-      totalOutput = _currentYearTotalPower;
+    // If all items have 0 outputs, divide space equally (e.g. 50% for 2 items)
+    if (totalOutput <= 0.0 && displayItems.isNotEmpty) {
+      values = List.filled(displayItems.length, 1.0);
+      totalOutput = displayItems.length.toDouble();
     }
 
-    final bool isNoData = displayItems.isEmpty || totalOutput <= 0.0;
+    final bool isNoData = displayItems.isEmpty;
     final bool isSingleSite = displayItems.length == 1 && !isNoData;
 
     return InkWell(

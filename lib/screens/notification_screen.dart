@@ -3,6 +3,7 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
+import 'analytics_screen.dart';
 import 'monitoring_screen.dart';
 
 enum NotificationType {
@@ -21,6 +22,8 @@ class NotificationItem {
   final NotificationType type;
   final String category;
   final String? panelId;
+  final String? aggregatorId;
+  final String? siteName;
   final String targetUid;
   bool isRead;
 
@@ -34,6 +37,8 @@ class NotificationItem {
     required this.type,
     this.category = NotificationScreen.defaultCategory,
     this.panelId,
+    this.aggregatorId,
+    this.siteName,
     this.targetUid = NotificationScreen.targetAll,
     this.isRead = false,
   });
@@ -63,7 +68,7 @@ class NotificationItem {
         formattedTime =
             '${diff.inMinutes}${NotificationScreen.suffixMinutesAgo}';
       } else if (diff.inDays < 1) {
-        formattedTime = '${diff.inHours}${NotificationScreen.suffixDaysAgo}';
+        formattedTime = '${diff.inHours}${NotificationScreen.suffixHoursAgo}';
       } else {
         formattedTime = '${diff.inDays}${NotificationScreen.suffixDaysAgo}';
       }
@@ -97,6 +102,11 @@ class NotificationItem {
       parsedIsRead = isReadRaw.toLowerCase() == 'true';
     }
 
+    final rawAggId =
+        data[NotificationScreen.fieldAggregatorId]?.toString() ??
+        data[NotificationScreen.fieldSiteId]?.toString();
+    final rawSiteName = data[NotificationScreen.fieldSiteName]?.toString();
+
     return NotificationItem(
       id: doc.id,
       senderName:
@@ -115,6 +125,10 @@ class NotificationItem {
           data[NotificationScreen.fieldCategory]?.toString() ??
           NotificationScreen.defaultCategorySystem,
       panelId: data[NotificationScreen.fieldPanelId]?.toString(),
+      aggregatorId: (rawAggId != null && rawAggId.isNotEmpty) ? rawAggId : null,
+      siteName: (rawSiteName != null && rawSiteName.isNotEmpty)
+          ? rawSiteName
+          : null,
       targetUid:
           data[NotificationScreen.fieldTargetUid]?.toString() ??
           NotificationScreen.targetAll,
@@ -150,6 +164,9 @@ class NotificationScreen extends StatefulWidget {
   static const String fieldTitle = 'title';
   static const String fieldMessage = 'message';
   static const String fieldPanelId = 'panelId';
+  static const String fieldAggregatorId = 'aggregatorId';
+  static const String fieldSiteId = 'siteId';
+  static const String fieldSiteName = 'siteName';
   static const String fieldIsRead = 'isRead';
   static const String targetAll = 'all';
 
@@ -177,6 +194,7 @@ class NotificationScreen extends StatefulWidget {
   static const String titleScreen = 'Notifications';
   static const String btnReadAll = 'Read All';
   static const String btnInspectHardware = 'Inspect Affected Panel Hardware';
+  static const String btnOpenCsvExport = 'Open CSV / TXT Download Screen';
   static const String btnCloseMessage = 'Close Message';
   static const String titleEmptyState = 'All Caught Up!';
   static const String msgEmptyState = 'You have no new notifications.';
@@ -267,10 +285,32 @@ class _NotificationScreenState extends State<NotificationScreen> {
     } catch (_) {}
   }
 
+  bool _isExportReadyNotification(NotificationItem item) {
+    return item.category.toLowerCase() == 'data export' ||
+        (item.aggregatorId != null && item.aggregatorId!.isNotEmpty);
+  }
+
+  void _navigateToAggregatorCsvScreen(NotificationItem item) {
+    if (!item.isRead) {
+      _updateReadStatusInFirestore(item.id, true);
+    }
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (context) => AnalyticsScreen(
+          initialSiteId: item.aggregatorId,
+          initialSiteName: item.siteName,
+          openExportModalOnStart: true,
+        ),
+      ),
+    );
+  }
+
   void _openEmailReaderSheet(NotificationItem item) {
     if (!item.isRead) {
       _updateReadStatusInFirestore(item.id, true);
     }
+
+    final bool isExportNotif = _isExportReadyNotification(item);
 
     final Color badgeColor;
     final String badgeLabel;
@@ -437,7 +477,47 @@ class _NotificationScreenState extends State<NotificationScreen> {
                 ),
               ),
             ),
-            if (item.panelId != null && item.panelId!.isNotEmpty) ...[
+            if (isExportNotif) ...[
+              SizedBox(
+                width: double.infinity,
+                height: 48,
+                child: ElevatedButton.icon(
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: NotificationScreen.colorPrimaryGreen,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(14),
+                    ),
+                    elevation: 0,
+                  ),
+                  icon: const Icon(
+                    Icons.download_rounded,
+                    color: Colors.white,
+                    size: 18,
+                  ),
+                  label: const Text(
+                    NotificationScreen.btnOpenCsvExport,
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                  onPressed: () {
+                    final nav = Navigator.of(modalContext);
+                    nav.pop();
+                    nav.push(
+                      MaterialPageRoute(
+                        builder: (context) => AnalyticsScreen(
+                          initialSiteId: item.aggregatorId,
+                          initialSiteName: item.siteName,
+                          openExportModalOnStart: true,
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              ),
+              const SizedBox(height: 10),
+            ] else if (item.panelId != null && item.panelId!.isNotEmpty) ...[
               SizedBox(
                 width: double.infinity,
                 height: 48,
@@ -769,7 +849,13 @@ class _NotificationScreenState extends State<NotificationScreen> {
     }
 
     return GestureDetector(
-      onTap: () => _openEmailReaderSheet(item),
+      onTap: () {
+        if (_isExportReadyNotification(item)) {
+          _navigateToAggregatorCsvScreen(item);
+        } else {
+          _openEmailReaderSheet(item);
+        }
+      },
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 250),
         margin: const EdgeInsets.only(bottom: 12),

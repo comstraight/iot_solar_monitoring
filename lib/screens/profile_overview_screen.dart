@@ -5,6 +5,7 @@ import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'editable_profile_screen.dart';
+import 'login_screen.dart';
 
 // ==================== CONSTANTS MANAGEMENT ====================
 abstract class _ProfileFirestoreKeys {
@@ -12,6 +13,7 @@ abstract class _ProfileFirestoreKeys {
   static const String fieldName = 'name';
   static const String fieldRole = 'role';
   static const String fieldEmail = 'email';
+  static const String fieldPendingEmail = 'pendingEmail';
   static const String fieldPhone = 'phone';
   static const String fieldUpdatedAt = 'updatedAt';
 }
@@ -25,6 +27,8 @@ abstract class _ProfileStrings {
 
   static const String sectionPersonalInformation = 'Personal Information';
   static const String labelEmailAddress = 'EMAIL ADDRESS';
+  static const String labelEmailVerificationPending =
+      'Email verification pending';
   static const String labelPhoneNumber = 'PHONE NUMBER';
   static const String buttonEditProfileDetails = 'Edit Profile Details';
 
@@ -99,35 +103,123 @@ abstract class _ProfileDimensions {
 }
 
 // --- DATA MODEL WITH FIREBASE REAL-TIME SYNC ---
-class ProfileData extends ChangeNotifier {
+class ProfileData extends ChangeNotifier with WidgetsBindingObserver {
   String name = '';
   String role = '';
   String email = '';
+  String pendingEmail = '';
   String phone = '';
   bool isLoading = true;
+  bool isSessionExpired = false;
 
   StreamSubscription<DocumentSnapshot>? _subscription;
   StreamSubscription<User?>? _authSubscription;
+  Timer? _verificationPollTimer;
+
+  bool get isEmailVerificationPending =>
+      pendingEmail.isNotEmpty &&
+      pendingEmail.toLowerCase() != email.toLowerCase();
+
+  String get displayEmail =>
+      isEmailVerificationPending ? pendingEmail : email;
 
   ProfileData() {
+    WidgetsBinding.instance.addObserver(this);
     _listenToAuthAndProfile();
   }
 
-  void _listenToAuthAndProfile() {
-    _authSubscription = FirebaseAuth.instance.authStateChanges().listen((user) {
-      _subscription?.cancel();
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      refreshAuthVerificationStatus();
+    }
+  }
 
+  void _syncVerificationPolling() {
+    if (isEmailVerificationPending) {
+      _verificationPollTimer ??= Timer.periodic(
+        const Duration(seconds: 4),
+        (_) => refreshAuthVerificationStatus(),
+      );
+    } else {
+      _verificationPollTimer?.cancel();
+      _verificationPollTimer = null;
+    }
+  }
+
+  /// Safely reloads Firebase Auth user without kicking the user out when email link is verified
+  Future<void> refreshAuthVerificationStatus() async {
+    var user = FirebaseAuth.instance.currentUser ??
+        await FirebaseAuth.instance.authStateChanges().first;
+    if (user == null) return;
+
+    try {
+      await user.reload();
+    } on FirebaseAuthException catch (e) {
+      if (e.code == 'user-token-expired' || e.code == 'invalid-user-token') {
+        try {
+          await user.getIdToken(true);
+        } catch (_) {}
+      }
+    } catch (_) {}
+
+    user = FirebaseAuth.instance.currentUser;
+    if (user == null) return;
+
+    final authEmail = (user.email ?? '').trim();
+    if (authEmail.isNotEmpty &&
+        (authEmail.toLowerCase() != email.toLowerCase() ||
+            (pendingEmail.isNotEmpty &&
+                authEmail.toLowerCase() == pendingEmail.toLowerCase()))) {
+      email = authEmail;
+      pendingEmail = '';
+      _syncVerificationPolling();
+      notifyListeners();
+
+      try {
+        await FirebaseFirestore.instance
+            .collection(_ProfileFirestoreKeys.collectionUsers)
+            .doc(user.uid)
+            .set({
+              _ProfileFirestoreKeys.fieldEmail: authEmail,
+              _ProfileFirestoreKeys.fieldPendingEmail: FieldValue.delete(),
+              _ProfileFirestoreKeys.fieldUpdatedAt:
+                  FieldValue.serverTimestamp(),
+            }, SetOptions(merge: true));
+      } catch (e) {
+        debugPrint('${_ProfileStrings.logFirestoreUpdateError} $e');
+      }
+    }
+  }
+
+  Future<void> _listenToAuthAndProfile() async {
+    // Wait for Firebase Auth (especially IndexedDB on Flutter Web) to finish initial session restoration
+    await FirebaseAuth.instance.authStateChanges().first;
+
+    _authSubscription = FirebaseAuth.instance.userChanges().listen((user) async {
       if (user == null) {
-        name = '';
-        role = '';
-        email = '';
-        phone = '';
-        isLoading = false;
-        notifyListeners();
+        // Give Auth a brief tick in case a token refresh is in flight
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        final currentActiveUser = FirebaseAuth.instance.currentUser;
+        if (currentActiveUser == null) {
+          _subscription?.cancel();
+          _verificationPollTimer?.cancel();
+          _verificationPollTimer = null;
+          name = '';
+          role = '';
+          email = '';
+          pendingEmail = '';
+          phone = '';
+          isLoading = false;
+          isSessionExpired = true;
+          notifyListeners();
+        }
         return;
       }
+      isSessionExpired = false;
 
       final uid = user.uid;
+      _subscription?.cancel();
 
       _subscription = FirebaseFirestore.instance
           .collection(_ProfileFirestoreKeys.collectionUsers)
@@ -141,17 +233,49 @@ class ProfileData extends ChangeNotifier {
                 role =
                     data[_ProfileFirestoreKeys.fieldRole] ??
                     _ProfileStrings.defaultRole;
-                email =
-                    data[_ProfileFirestoreKeys.fieldEmail] ??
-                    (user.email ?? '');
+                final storedEmail =
+                    (data[_ProfileFirestoreKeys.fieldEmail] ??
+                            user.email ??
+                            '')
+                        .toString()
+                        .trim();
+                final storedPending =
+                    (data[_ProfileFirestoreKeys.fieldPendingEmail] ?? '')
+                        .toString()
+                        .trim();
                 phone = data[_ProfileFirestoreKeys.fieldPhone] ?? '';
+
+                final authEmail = (user.email ?? '').trim();
+                if (authEmail.isNotEmpty &&
+                    storedPending.isNotEmpty &&
+                    authEmail.toLowerCase() == storedPending.toLowerCase()) {
+                  email = authEmail;
+                  pendingEmail = '';
+                  FirebaseFirestore.instance
+                      .collection(_ProfileFirestoreKeys.collectionUsers)
+                      .doc(uid)
+                      .update({
+                        _ProfileFirestoreKeys.fieldEmail: authEmail,
+                        _ProfileFirestoreKeys.fieldPendingEmail:
+                            FieldValue.delete(),
+                      })
+                      .catchError((_) {});
+                } else {
+                  email = storedEmail;
+                  pendingEmail = storedPending;
+                }
               } else {
-                // Fallback for newly registered accounts whose profile doc isn't created yet
                 email = user.email ?? '';
+                pendingEmail = '';
                 role = _ProfileStrings.defaultRole;
               }
               isLoading = false;
+              _syncVerificationPolling();
               notifyListeners();
+
+              if (isEmailVerificationPending) {
+                refreshAuthVerificationStatus();
+              }
             },
             onError: (error) {
               debugPrint('${_ProfileStrings.logFirestoreListenError} $error');
@@ -221,6 +345,8 @@ class ProfileData extends ChangeNotifier {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _verificationPollTimer?.cancel();
     _subscription?.cancel();
     _authSubscription?.cancel();
     super.dispose();
@@ -241,15 +367,81 @@ void main() {
 }
 
 // ==================== PROFILE OVERVIEW SCREEN ====================
-class ProfileOverviewScreen extends StatelessWidget {
+class ProfileOverviewScreen extends StatefulWidget {
   final ProfileData? profile;
   final VoidCallback? onEditPressed;
 
   const ProfileOverviewScreen({super.key, this.profile, this.onEditPressed});
 
   @override
+  State<ProfileOverviewScreen> createState() => _ProfileOverviewScreenState();
+}
+
+class _ProfileOverviewScreenState extends State<ProfileOverviewScreen> {
+  ProfileData? _ownedProfileData;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.profile == null) {
+      try {
+        context.read<ProfileData>();
+      } catch (_) {
+        _ownedProfileData = ProfileData();
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _ownedProfileData?.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final profileData = profile ?? context.watch<ProfileData>();
+    final ProfileData? inheritedProfile = widget.profile ??
+        (_ownedProfileData == null ? context.watch<ProfileData>() : null);
+
+    if (inheritedProfile != null) {
+      return _buildScaffold(context, inheritedProfile);
+    }
+
+    return AnimatedBuilder(
+      animation: _ownedProfileData!,
+      builder: (context, _) => _buildScaffold(context, _ownedProfileData!),
+    );
+  }
+
+  Widget _buildScaffold(BuildContext context, ProfileData profileData) {
+    if (profileData.isSessionExpired) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            behavior: SnackBarBehavior.floating,
+            backgroundColor: _ProfileColors.darkGreen,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(10),
+            ),
+            content: const Text(
+              'Your email was updated! Please sign in again with your new email.',
+              style: TextStyle(color: Colors.white),
+            ),
+          ),
+        );
+        Navigator.of(context).pushAndRemoveUntil(
+          MaterialPageRoute(builder: (_) => const SlickLoginScreen()),
+          (route) => false,
+        );
+      });
+      return const Scaffold(
+        backgroundColor: _ProfileColors.pageBg,
+        body: Center(
+          child: CircularProgressIndicator(color: _ProfileColors.midGreen),
+        ),
+      );
+    }
 
     if (profileData.isLoading) {
       return const Scaffold(
@@ -418,9 +610,12 @@ class ProfileOverviewScreen extends StatelessWidget {
                       _buildInfoListTile(
                         icon: CupertinoIcons.mail_solid,
                         label: _ProfileStrings.labelEmailAddress,
-                        value: profileData.email.isEmpty
+                        value: profileData.displayEmail.isEmpty
                             ? _ProfileStrings.notProvided
-                            : profileData.email,
+                            : profileData.displayEmail,
+                        pendingNotice: profileData.isEmailVerificationPending
+                            ? _ProfileStrings.labelEmailVerificationPending
+                            : null,
                       ),
                       _buildDivider(),
                       _buildInfoListTile(
@@ -455,15 +650,18 @@ class ProfileOverviewScreen extends StatelessWidget {
                     height: _ProfileDimensions.buttonHeight,
                     child: ElevatedButton(
                       onPressed:
-                          onEditPressed ??
-                          () {
-                            Navigator.push(
+                          widget.onEditPressed ??
+                          () async {
+                            await Navigator.push(
                               context,
                               MaterialPageRoute(
                                 builder: (context) =>
                                     const EditableProfileScreen(),
                               ),
                             );
+                            if (mounted) {
+                              await profileData.refreshAuthVerificationStatus();
+                            }
                           },
                       style: ElevatedButton.styleFrom(
                         backgroundColor: _ProfileColors.darkGreen,
@@ -609,6 +807,7 @@ class ProfileOverviewScreen extends StatelessWidget {
     required IconData icon,
     required String label,
     required String value,
+    String? pendingNotice,
   }) {
     return ListTile(
       contentPadding: const EdgeInsets.symmetric(
@@ -638,27 +837,65 @@ class ProfileOverviewScreen extends StatelessWidget {
           letterSpacing: _ProfileDimensions.letterSpacingLabel,
         ),
       ),
-      subtitle: AnimatedSwitcher(
-        duration: const Duration(milliseconds: 250),
-        transitionBuilder: (child, animation) => FadeTransition(
-          opacity: animation,
-          child: SlideTransition(
-            position: Tween<Offset>(
-              begin: const Offset(0.0, 0.15),
-              end: Offset.zero,
-            ).animate(animation),
-            child: child,
+      subtitle: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          AnimatedSwitcher(
+            duration: const Duration(milliseconds: 250),
+            transitionBuilder: (child, animation) => FadeTransition(
+              opacity: animation,
+              child: SlideTransition(
+                position: Tween<Offset>(
+                  begin: const Offset(0.0, 0.15),
+                  end: Offset.zero,
+                ).animate(animation),
+                child: child,
+              ),
+            ),
+            child: Text(
+              value,
+              key: ValueKey<String>(value),
+              style: const TextStyle(
+                fontSize: _ProfileDimensions.fontSizeValue,
+                fontWeight: FontWeight.bold,
+                color: _ProfileColors.darkGreen,
+              ),
+            ),
           ),
-        ),
-        child: Text(
-          value,
-          key: ValueKey<String>(value),
-          style: const TextStyle(
-            fontSize: _ProfileDimensions.fontSizeValue,
-            fontWeight: FontWeight.bold,
-            color: _ProfileColors.darkGreen,
-          ),
-        ),
+          if (pendingNotice != null && pendingNotice.isNotEmpty) ...[
+            const SizedBox(height: 4),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+              decoration: BoxDecoration(
+                color: const Color(0xFFFFF8E1),
+                borderRadius: BorderRadius.circular(6),
+                border: Border.all(
+                  color: const Color(0xFFF59E0B).withValues(alpha: 0.45),
+                ),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(
+                    CupertinoIcons.clock_fill,
+                    size: 11,
+                    color: Color(0xFFD97706),
+                  ),
+                  const SizedBox(width: 4),
+                  Text(
+                    pendingNotice,
+                    style: const TextStyle(
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w600,
+                      color: Color(0xFFB45309),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ],
       ),
     );
   }

@@ -76,7 +76,7 @@ class _EditableProfileScreenState extends State<EditableProfileScreen> {
 
   /// Fetches profile data and syncs pending email confirmations
   Future<void> _loadUserProfile() async {
-    var currentUser = FirebaseAuth.instance.currentUser;
+    User? currentUser = FirebaseAuth.instance.currentUser;
 
     if (currentUser == null) {
       if (mounted) setState(() => _isFetching = false);
@@ -84,9 +84,21 @@ class _EditableProfileScreenState extends State<EditableProfileScreen> {
     }
 
     try {
-      // Reload user token to get latest email verification status
-      await currentUser.reload();
-      currentUser = FirebaseAuth.instance.currentUser ?? currentUser;
+      // Reload user token safely (avoid forcing logout if token refreshed after email link verification)
+      try {
+        await currentUser.reload();
+        currentUser = FirebaseAuth.instance.currentUser ?? currentUser;
+      } on FirebaseAuthException catch (e) {
+        if (e.code != 'user-token-expired' && e.code != 'invalid-user-token') {
+          rethrow;
+        }
+        currentUser = FirebaseAuth.instance.currentUser ?? currentUser;
+      }
+
+      if (currentUser == null) {
+        if (mounted) setState(() => _isFetching = false);
+        return;
+      }
 
       // Disable email modification if signed in via social OAuth provider
       _isEmailEditable = currentUser.providerData.any(
@@ -103,11 +115,17 @@ class _EditableProfileScreenState extends State<EditableProfileScreen> {
       if (docSnapshot.exists && docSnapshot.data() != null) {
         final data = docSnapshot.data()!;
         _initialName = data['name'] ?? currentUser.displayName ?? '';
-        _initialEmail = data['email'] ?? currentUser.email ?? '';
+        final String storedEmail = data['email'] ?? currentUser.email ?? '';
+        final String pendingEmail = (data['pendingEmail'] ?? '').toString().trim();
         _initialPhone = data['phone'] ?? '';
 
         // Auto-resolve pending email if user verified it in Auth since last visit
-        if (currentUser.email != null && currentUser.email != _initialEmail) {
+        if (currentUser.email != null &&
+            currentUser.email!.isNotEmpty &&
+            (currentUser.email != storedEmail ||
+                (pendingEmail.isNotEmpty &&
+                    currentUser.email!.toLowerCase() ==
+                        pendingEmail.toLowerCase()))) {
           _initialEmail = currentUser.email!;
           try {
             await FirebaseFirestore.instance
@@ -120,6 +138,10 @@ class _EditableProfileScreenState extends State<EditableProfileScreen> {
           } catch (e) {
             debugPrint('Failed to resolve pending email sync: $e');
           }
+        } else if (pendingEmail.isNotEmpty) {
+          _initialEmail = pendingEmail;
+        } else {
+          _initialEmail = storedEmail;
         }
       } else {
         _initialName = currentUser.displayName ?? '';
@@ -159,8 +181,10 @@ class _EditableProfileScreenState extends State<EditableProfileScreen> {
 
       final bool isEmailChanged =
           _isEmailEditable &&
-          currentUser.email != null &&
-          currentUser.email != updatedEmail;
+          updatedEmail.isNotEmpty &&
+          updatedEmail.toLowerCase() != _initialEmail.toLowerCase() &&
+          (currentUser.email == null ||
+              currentUser.email!.toLowerCase() != updatedEmail.toLowerCase());
 
       // 1. First trigger Firebase Auth updates (if required) before Firestore write
       if (currentUser.displayName != updatedName) {
@@ -184,6 +208,10 @@ class _EditableProfileScreenState extends State<EditableProfileScreen> {
 
       if (!isEmailChanged) {
         userUpdateData['email'] = updatedEmail;
+        if (currentUser.email != null &&
+            currentUser.email!.toLowerCase() == updatedEmail.toLowerCase()) {
+          userUpdateData['pendingEmail'] = FieldValue.delete();
+        }
       } else {
         userUpdateData['pendingEmail'] = updatedEmail;
       }

@@ -146,6 +146,9 @@ class MonitoringScreen extends StatefulWidget {
   static const String currencyPesos = '₱';
   static const String titleLoading = 'Loading...';
 
+  static const int offlineTimeoutSeconds = 120;
+  static const int watchdogCheckIntervalSeconds = 3;
+
   static const List<String> monthNames = [
     'Jan',
     'Feb',
@@ -173,6 +176,7 @@ class MonitoringScreen extends StatefulWidget {
 
 class _MonitoringScreenState extends State<MonitoringScreen> {
   String _effectivePanelId = MonitoringScreen.defaultPanelId;
+  bool _hasTriedDefaultFallback = false;
 
   int _selectedTimeframe = 0; // 0: Daily, 1: Weekly, 2: Annually
   late PageController _pageController;
@@ -211,11 +215,17 @@ class _MonitoringScreenState extends State<MonitoringScreen> {
   double _annualDegradationRate = MonitoringScreen.defaultAnnualDegradationRate;
   double _currentEfficiencyRatio =
       MonitoringScreen.defaultCurrentEfficiencyRatio;
+  double _tariffRate = 12.0;
 
   List<MonitoringRecord> _dailyRecords = [];
   List<MonitoringRecord> _weeklyRecords = [];
   List<MonitoringRecord> _annualRecords = [];
   List<List<DegradationYearPoint>> _degradationSlides = [[]];
+
+  String _localTodayKey() {
+    final now = DateTime.now();
+    return '${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
+  }
 
   @override
   void initState() {
@@ -227,7 +237,7 @@ class _MonitoringScreenState extends State<MonitoringScreen> {
           .toUtc()
           .difference(_lastTelemetryTimestamp!)
           .inSeconds;
-      _isOpiOffline = diffSec > 75;
+      _isOpiOffline = diffSec > MonitoringScreen.offlineTimeoutSeconds;
       if (_isOpiOffline) {
         _selectedStatus = MonitoringScreen.statusOffline;
       }
@@ -244,33 +254,35 @@ class _MonitoringScreenState extends State<MonitoringScreen> {
 
   void _startOpiOfflineWatchdog() {
     _opiOfflineWatchdogTimer?.cancel();
-    _opiOfflineWatchdogTimer = Timer.periodic(const Duration(seconds: 3), (
-      timer,
-    ) {
-      if (!mounted) return;
-      if (_lastTelemetryTimestamp != null) {
-        final diffSec = DateTime.now()
-            .toUtc()
-            .difference(_lastTelemetryTimestamp!)
-            .inSeconds;
-        final bool offlineNow = diffSec > 75;
-        if (offlineNow != _isOpiOffline) {
-          setState(() {
-            _isOpiOffline = offlineNow;
-            if (_isOpiOffline) {
+    _opiOfflineWatchdogTimer = Timer.periodic(
+      const Duration(seconds: MonitoringScreen.watchdogCheckIntervalSeconds),
+      (timer) {
+        if (!mounted) return;
+        if (_lastTelemetryTimestamp != null) {
+          final diffSec = DateTime.now()
+              .toUtc()
+              .difference(_lastTelemetryTimestamp!)
+              .inSeconds;
+          final bool offlineNow =
+              diffSec > MonitoringScreen.offlineTimeoutSeconds;
+          if (offlineNow != _isOpiOffline) {
+            setState(() {
+              _isOpiOffline = offlineNow;
+              if (_isOpiOffline) {
+                _selectedStatus = MonitoringScreen.statusOffline;
+              }
+            });
+          }
+        } else {
+          if (!_isOpiOffline) {
+            setState(() {
+              _isOpiOffline = true;
               _selectedStatus = MonitoringScreen.statusOffline;
-            }
-          });
+            });
+          }
         }
-      } else {
-        if (!_isOpiOffline) {
-          setState(() {
-            _isOpiOffline = true;
-            _selectedStatus = MonitoringScreen.statusOffline;
-          });
-        }
-      }
-    });
+      },
+    );
   }
 
   Future<void> _resolvePanelIdAndInit() async {
@@ -301,6 +313,7 @@ class _MonitoringScreenState extends State<MonitoringScreen> {
     }
 
     if (!mounted) return;
+    _hasTriedDefaultFallback = false;
     _listenToAnalyticsFirestore();
   }
 
@@ -314,6 +327,14 @@ class _MonitoringScreenState extends State<MonitoringScreen> {
           if (!mounted || !snapshot.exists || snapshot.data() == null) return;
 
           final data = snapshot.data() as Map<String, dynamic>;
+
+          if (data.containsKey('tariff_rate_per_kwh') &&
+              data['tariff_rate_per_kwh'] is num) {
+            _tariffRate = max(
+              0.0,
+              (data['tariff_rate_per_kwh'] as num).toDouble(),
+            );
+          }
 
           // OrangePi heartbeat update check (Supports Timestamp, String, and Epoch int)
           final lastUpdatedVal = data['last_updated'];
@@ -335,16 +356,27 @@ class _MonitoringScreenState extends State<MonitoringScreen> {
                   .toUtc()
                   .difference(_lastTelemetryTimestamp!)
                   .inSeconds;
-              _isOpiOffline = diffSec > 75;
+              _isOpiOffline = diffSec > MonitoringScreen.offlineTimeoutSeconds;
             }
           }
 
           final panels =
               data[MonitoringScreen.fieldPanels] as Map<String, dynamic>? ?? {};
 
-          final String targetId = panels.containsKey(widget.panelId)
+          String targetId = panels.containsKey(widget.panelId)
               ? widget.panelId!
               : _effectivePanelId;
+
+          if (!panels.containsKey(targetId) &&
+              panels.isNotEmpty &&
+              (widget.panelId == null || widget.panelId!.isEmpty)) {
+            targetId = panels.keys.first;
+            if (targetId != _effectivePanelId) {
+              _effectivePanelId = targetId;
+              _hasTriedDefaultFallback = false;
+              _listenToAnalyticsFirestore();
+            }
+          }
 
           if (panels.containsKey(targetId)) {
             final panelDoc = panels[targetId] as Map<String, dynamic>;
@@ -456,26 +488,51 @@ class _MonitoringScreenState extends State<MonitoringScreen> {
         });
   }
 
-  void _listenToAnalyticsFirestore() {
+  void _listenToAnalyticsFirestore([String? overridePanelId]) {
     final timeframeCol = _selectedTimeframe == 0
         ? MonitoringScreen.subColDaily
         : _selectedTimeframe == 1
         ? MonitoringScreen.subColWeekly
         : MonitoringScreen.subColAnnually;
 
+    final queryPanelId = overridePanelId ?? _effectivePanelId;
+
     _analyticsSubscription?.cancel();
     _analyticsSubscription = FirebaseFirestore.instance
         .collection(MonitoringScreen.colAnalytics)
-        .doc(_effectivePanelId)
+        .doc(queryPanelId)
         .collection(timeframeCol)
         .snapshots(includeMetadataChanges: false)
         .listen((snapshot) {
+          if (!mounted) return;
+          if (snapshot.docs.isEmpty &&
+              !_hasTriedDefaultFallback &&
+              queryPanelId != MonitoringScreen.defaultPanelId) {
+            _hasTriedDefaultFallback = true;
+            _listenToAnalyticsFirestore(MonitoringScreen.defaultPanelId);
+            return;
+          }
           _processAnalyticsSnapshot(snapshot);
         });
   }
 
   void _processAnalyticsSnapshot(QuerySnapshot snapshot) {
     if (!mounted || snapshot.docs.isEmpty) return;
+
+    final sortedDocs = List<QueryDocumentSnapshot>.from(snapshot.docs)
+      ..sort((a, b) => a.id.compareTo(b.id));
+
+    if (_selectedTimeframe == 0) {
+      final todayKey = _localTodayKey();
+      final upToToday = sortedDocs
+          .where((doc) => doc.id.compareTo(todayKey) <= 0)
+          .toList();
+      if (upToToday.isNotEmpty) {
+        sortedDocs
+          ..clear()
+          ..addAll(upToToday);
+      }
+    }
 
     List<MonitoringRecord> records = [];
 
@@ -496,7 +553,7 @@ class _MonitoringScreenState extends State<MonitoringScreen> {
     }
 
     if (_selectedTimeframe == 2) {
-      for (var doc in snapshot.docs) {
+      for (var doc in sortedDocs) {
         final data = doc.data() as Map<String, dynamic>;
         final yearId = doc.id;
         final barsRaw =
@@ -651,9 +708,13 @@ class _MonitoringScreenState extends State<MonitoringScreen> {
         );
       }
     } else {
-      for (var doc in snapshot.docs) {
+      const weekLabels = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+      final now = DateTime.now();
+      final todayWeekLabel = weekLabels[now.weekday % 7];
+
+      for (var doc in sortedDocs) {
         final data = doc.data() as Map<String, dynamic>;
-        final title = data[MonitoringScreen.fieldTitle] as String? ?? '';
+        final title = data[MonitoringScreen.fieldTitle] as String? ?? doc.id;
         final double rawTotalKwh =
             (data[MonitoringScreen.fieldTotalKwh] as num?)?.toDouble() ?? 0.0;
         final safeTotalKwh = max(0.0, rawTotalKwh);
@@ -684,7 +745,9 @@ class _MonitoringScreenState extends State<MonitoringScreen> {
         List<BarData> bars = [];
         final bucketKeys = _selectedTimeframe == 0
             ? ['06:00', '09:00', '12:00', '15:00', '18:00']
-            : barsRaw.keys.toList();
+            : weekLabels;
+        final bool isLatestWeekDoc =
+            _selectedTimeframe == 1 && doc.id == sortedDocs.last.id;
 
         for (var key in bucketKeys) {
           final val = getBarValueRaw(barsRaw, key);
@@ -707,18 +770,21 @@ class _MonitoringScreenState extends State<MonitoringScreen> {
           final heightRatio = (safeTotalKwh <= 0.0 || rawVal <= 0.0)
               ? 0.0
               : (rawVal / ceiling).clamp(0.0, 1.0);
+          final bool isTodayBar = isLatestWeekDoc && key == todayWeekLabel;
           final isPeak =
               peakVal > 0 &&
               rawVal == peakVal &&
               rawVal > 0 &&
-              safeTotalKwh > 0;
+              safeTotalKwh > 0 &&
+              !isTodayBar;
 
           bars.add(
             BarData(
               label: key,
               val: heightRatio,
               isHighlight: isPeak,
-              peakVal: isPeak
+              isInProgress: isTodayBar,
+              peakVal: (isPeak || (isTodayBar && rawVal > 0))
                   ? (displayLabel.isNotEmpty
                         ? displayLabel
                         : '${(rawVal * MonitoringScreen.wattsPerKw).toInt()} ${MonitoringScreen.unitWatts}')
@@ -772,6 +838,7 @@ class _MonitoringScreenState extends State<MonitoringScreen> {
       setState(() {
         _selectedTimeframe = newTimeframe;
         _activePageIndex = 0;
+        _hasTriedDefaultFallback = false;
       });
       _listenToAnalyticsFirestore();
     }
@@ -1077,7 +1144,26 @@ class _MonitoringScreenState extends State<MonitoringScreen> {
                       ),
                     ),
                   ),
-                  const SizedBox(width: 48),
+                  GestureDetector(
+                    onTap: () {
+                      _hasTriedDefaultFallback = false;
+                      _initStatusSubscription();
+                      _listenToAnalyticsFirestore();
+                    },
+                    child: Container(
+                      height: 48,
+                      width: 48,
+                      decoration: const BoxDecoration(
+                        color: MonitoringScreen.cardBg,
+                        shape: BoxShape.circle,
+                      ),
+                      child: const Icon(
+                        Icons.refresh_rounded,
+                        color: Colors.black87,
+                        size: 22,
+                      ),
+                    ),
+                  ),
                 ],
               ),
             ),
@@ -1656,9 +1742,9 @@ class _MonitoringScreenState extends State<MonitoringScreen> {
                                     );
                                   },
                                   child: Text(
-                                    '${MonitoringScreen.currencyPesos} ${(max(0.0, double.tryParse(latestRecord.totalKwh) ?? 0.0) * MonitoringScreen.defaultTariffRateMultiplier).toStringAsFixed(2)}',
+                                    '${MonitoringScreen.currencyPesos} ${(max(0.0, double.tryParse(latestRecord.totalKwh) ?? 0.0) * _tariffRate).toStringAsFixed(2)}',
                                     key: ValueKey<String>(
-                                      'kpi_savings_${latestRecord.totalKwh}',
+                                      'kpi_savings_${latestRecord.totalKwh}_$_tariffRate',
                                     ),
                                     style: const TextStyle(
                                       fontSize: 20,

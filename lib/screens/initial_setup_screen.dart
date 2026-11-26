@@ -336,14 +336,39 @@ class _InitialSetupScreenState extends State<InitialSetupScreen>
                       (100000 +
                               (DateTime.now().millisecondsSinceEpoch % 900000))
                           .toString();
-                  await FirebaseFirestore.instance
+                  final aggDocRef = FirebaseFirestore.instance
                       .collection(_AppFirestore.collectionAggregators)
-                      .doc(aggId)
-                      .update({
-                        _AppFirestore.fieldOwnerUid: '',
-                        _AppFirestore.fieldIsClaimed: false,
-                        _AppFirestore.fieldPasscode: newPasscode,
-                      });
+                      .doc(aggId);
+                  final aggSnapshot = await aggDocRef.get();
+                  final oldPanels =
+                      (aggSnapshot.data()?[_AppFirestore.fieldDetectedPanels]
+                              as List<dynamic>?)
+                          ?.map((e) => e.toString())
+                          .toList() ??
+                      [];
+
+                  await aggDocRef.update({
+                    _AppFirestore.fieldOwnerUid: '',
+                    _AppFirestore.fieldIsClaimed: false,
+                    _AppFirestore.fieldPasscode: newPasscode,
+                    _AppFirestore.fieldDetectedPanels: [],
+                    'panel_names': FieldValue.delete(),
+                  });
+
+                  if (_currentUid != null && _currentUid!.isNotEmpty) {
+                    final userUpdate = <String, dynamic>{
+                      'activeAggregatorId': FieldValue.delete(),
+                    };
+                    if (oldPanels.isNotEmpty) {
+                      userUpdate['pairedDevices'] = FieldValue.arrayRemove(
+                        oldPanels,
+                      );
+                    }
+                    await FirebaseFirestore.instance
+                        .collection(_AppFirestore.collectionUsers)
+                        .doc(_currentUid)
+                        .set(userUpdate, SetOptions(merge: true));
+                  }
                   if (mounted) {
                     _showSnackBar(
                       context,

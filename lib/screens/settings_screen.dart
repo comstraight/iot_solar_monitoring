@@ -1,9 +1,12 @@
+import 'dart:io';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
+import 'package:path_provider/path_provider.dart';
 
 import 'profile_overview_screen.dart';
 import 'security_settings_screen.dart';
@@ -20,6 +23,7 @@ abstract class _SettingsFirestoreKeys {
   static const String collectionUsers = 'users';
   static const String fieldName = 'name';
   static const String fieldEmail = 'email';
+  static const String fieldPendingEmail = 'pendingEmail';
   static const String fieldPhone = 'phone';
 }
 
@@ -77,7 +81,7 @@ abstract class _SettingsStrings {
   static const String subtitleMuteAlerts = 'Mute non-critical alerts';
 
   static const String tileClearCache = 'Clear Storage Cache';
-  static const String subtitleCacheSize = 'Local Cache: 42.8 MB';
+  static const String subtitleCacheCalculating = 'Calculating local cache...';
   static const String cacheClearedMessage = 'Cache cleared successfully!';
 
   static const String tileFeedback = 'Feedback';
@@ -105,7 +109,7 @@ abstract class _SettingsStrings {
 
   static const String dialogClearCacheTitle = 'Clear Local Cache?';
   static const String dialogClearCacheContent =
-      'This will free up local storage space.';
+      'This will free up local storage space without signing you out.';
 
   static const String dialogLogoutTitle = 'Log Out';
   static const String dialogLogoutContent = 'Are you sure you want to log out?';
@@ -227,6 +231,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Set<String> _deliveryMethods = {_SettingsStrings.defaultDeliveryPush};
   bool _quietHours = false;
 
+  // Cache Management State
+  double _cacheSizeMb = 0.0;
+  bool _isCalculatingCache = true;
+  bool _isClearingCache = false;
+
   @override
   void initState() {
     super.initState();
@@ -237,6 +246,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Future<void> _loadLocalSettings() async {
     final prefs = await SharedPreferences.getInstance();
     final currentUser = FirebaseAuth.instance.currentUser;
+
+    // Calculate real cache usage
+    _calculateCacheSize();
 
     // Fetch initial tariff rate & preferences from Firestore
     try {
@@ -310,6 +322,122 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _quietHours =
           prefs.getBool(_SettingsSharedPreferencesKeys.prefQuietHours) ?? false;
     });
+  }
+
+  // --- DYNAMIC CACHE USAGE & CLEANUP LOGIC ---
+  /// Computes the actual size of the temporary directory (non-session disk cache) in MB.
+  Future<void> _calculateCacheSize() async {
+    if (!mounted) return;
+    if (kIsWeb) {
+      setState(() {
+        _cacheSizeMb = 0.0;
+        _isCalculatingCache = false;
+      });
+      return;
+    }
+    setState(() => _isCalculatingCache = true);
+
+    try {
+      final tempDir = await getTemporaryDirectory();
+      final double totalBytes = await _getDirectorySize(tempDir);
+      if (mounted) {
+        setState(() {
+          _cacheSizeMb = totalBytes / (1024 * 1024);
+          _isCalculatingCache = false;
+        });
+      }
+    } catch (e) {
+      debugPrint('Error calculating cache size: $e');
+      if (mounted) {
+        setState(() => _isCalculatingCache = false);
+      }
+    }
+  }
+
+  /// Helper to recursively calculate directory byte size.
+  Future<double> _getDirectorySize(Directory dir) async {
+    double size = 0;
+    try {
+      if (await dir.exists()) {
+        await for (final FileSystemEntity entity in dir.list(
+          recursive: true,
+          followLinks: false,
+        )) {
+          if (entity is File) {
+            size += await entity.length();
+          }
+        }
+      }
+    } catch (e) {
+      debugPrint('Error measuring directory ${dir.path}: $e');
+    }
+    return size;
+  }
+
+  /// Clears non-essential temporary disk cache and image memory cache.
+  /// SAFELY PRESERVES: SharedPreferences, FirebaseAuth user session token, secure storage, and databases.
+  Future<void> _clearStorageCache() async {
+    if (_isClearingCache) return;
+
+    setState(() => _isClearingCache = true);
+
+    try {
+      // 1. Clear Flutter image/painting in-memory caches
+      PaintingBinding.instance.imageCache.clear();
+      PaintingBinding.instance.imageCache.clearLiveImages();
+
+      // 2. Clear disk temporary directory (cached network images, HTTP temp files)
+      if (!kIsWeb) {
+        final tempDir = await getTemporaryDirectory();
+      if (await tempDir.exists()) {
+        final List<FileSystemEntity> children = tempDir.listSync();
+        for (final child in children) {
+          try {
+            if (child is File) {
+              await child.delete();
+            } else if (child is Directory) {
+              await child.delete(recursive: true);
+            }
+          } catch (e) {
+            debugPrint('Skipped locked cache item: ${child.path}');
+          }
+        }
+      }
+      }
+
+      // 3. Recalculate remaining cache size after deletion
+      await _calculateCacheSize();
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            behavior: SnackBarBehavior.floating,
+            backgroundColor: _SettingsColors.darkGreen,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(
+                _SettingsDimensions.borderRadiusSmall,
+              ),
+            ),
+            content: const Row(
+              children: [
+                Icon(
+                  CupertinoIcons.checkmark_circle_fill,
+                  color: _SettingsColors.snackbarCheckmark,
+                ),
+                SizedBox(width: _SettingsDimensions.paddingMedium),
+                Text(_SettingsStrings.cacheClearedMessage),
+              ],
+            ),
+          ),
+        );
+      }
+    } catch (e) {
+      debugPrint('Error clearing cache: $e');
+    } finally {
+      if (mounted) {
+        setState(() => _isClearingCache = false);
+      }
+    }
   }
 
   // --- SYSTEM NOTIFICATION PERMISSION HANDLER ---
@@ -805,8 +933,49 @@ class _SettingsScreenState extends State<SettingsScreen> {
     return StreamBuilder<User?>(
       stream: FirebaseAuth.instance.userChanges(),
       builder: (context, authSnapshot) {
+        if (authSnapshot.connectionState == ConnectionState.waiting &&
+            FirebaseAuth.instance.currentUser == null) {
+          return const Scaffold(
+            backgroundColor: _SettingsColors.pageBg,
+            body: Center(
+              child: CircularProgressIndicator(color: _SettingsColors.midGreen),
+            ),
+          );
+        }
+
         final currentUser =
             authSnapshot.data ?? FirebaseAuth.instance.currentUser;
+
+        if (currentUser == null) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted) return;
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                behavior: SnackBarBehavior.floating,
+                backgroundColor: _SettingsColors.darkGreen,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(
+                    _SettingsDimensions.borderRadiusSmall,
+                  ),
+                ),
+                content: const Text(
+                  'Session refreshed after email verification. Please sign in again.',
+                  style: TextStyle(color: _SettingsColors.textWhite),
+                ),
+              ),
+            );
+            Navigator.of(context).pushAndRemoveUntil(
+              MaterialPageRoute(builder: (_) => const SlickLoginScreen()),
+              (route) => false,
+            );
+          });
+          return const Scaffold(
+            backgroundColor: _SettingsColors.pageBg,
+            body: Center(
+              child: CircularProgressIndicator(color: _SettingsColors.midGreen),
+            ),
+          );
+        }
 
         return Scaffold(
           backgroundColor: _SettingsColors.pageBg,
@@ -906,11 +1075,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                             .fieldName] ??
                                         currentUser?.displayName ??
                                         _SettingsStrings.fallbackName;
-                                    final String email =
+                                    final String storedEmail =
                                         data?[_SettingsFirestoreKeys
                                             .fieldEmail] ??
                                         currentUser?.email ??
                                         _SettingsStrings.fallbackEmail;
+                                    final String pendingEmail =
+                                        (data?[_SettingsFirestoreKeys
+                                                    .fieldPendingEmail] ??
+                                                '')
+                                            .toString()
+                                            .trim();
+                                    final String email = pendingEmail.isNotEmpty
+                                        ? '$pendingEmail (Pending)'
+                                        : storedEmail;
                                     final String phone =
                                         data?[_SettingsFirestoreKeys
                                             .fieldPhone] ??
@@ -1344,55 +1522,37 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                           _SettingsDimensions.fontSizeBody,
                                     ),
                                   ),
-                                  subtitle: const Text(
-                                    _SettingsStrings.subtitleCacheSize,
-                                    style: TextStyle(
+                                  subtitle: Text(
+                                    _isCalculatingCache
+                                        ? _SettingsStrings
+                                              .subtitleCacheCalculating
+                                        : 'Local Cache: ${_cacheSizeMb.toStringAsFixed(1)} MB',
+                                    style: const TextStyle(
                                       fontSize: _SettingsDimensions.fontSizeSub,
                                       color: _SettingsColors.textGrey,
                                     ),
                                   ),
-                                  onTap: () => _showConfirmationDialog(
-                                    title:
-                                        _SettingsStrings.dialogClearCacheTitle,
-                                    content: _SettingsStrings
-                                        .dialogClearCacheContent,
-                                    confirmText: _SettingsStrings.buttonClear,
-                                    onConfirm: () =>
-                                        ScaffoldMessenger.of(
-                                          context,
-                                        ).showSnackBar(
-                                          SnackBar(
-                                            behavior: SnackBarBehavior.floating,
-                                            backgroundColor:
-                                                _SettingsColors.darkGreen,
-                                            shape: RoundedRectangleBorder(
-                                              borderRadius:
-                                                  BorderRadius.circular(
-                                                    _SettingsDimensions
-                                                        .borderRadiusSmall,
-                                                  ),
-                                            ),
-                                            content: const Row(
-                                              children: [
-                                                Icon(
-                                                  CupertinoIcons
-                                                      .checkmark_circle_fill,
-                                                  color: _SettingsColors
-                                                      .snackbarCheckmark,
-                                                ),
-                                                SizedBox(
-                                                  width: _SettingsDimensions
-                                                      .paddingMedium,
-                                                ),
-                                                Text(
-                                                  _SettingsStrings
-                                                      .cacheClearedMessage,
-                                                ),
-                                              ],
-                                            ),
+                                  trailing: _isClearingCache
+                                      ? const SizedBox(
+                                          width: 18,
+                                          height: 18,
+                                          child: CircularProgressIndicator(
+                                            strokeWidth: 2,
+                                            color: _SettingsColors.midGreen,
                                           ),
+                                        )
+                                      : null,
+                                  onTap: _isClearingCache
+                                      ? null
+                                      : () => _showConfirmationDialog(
+                                          title: _SettingsStrings
+                                              .dialogClearCacheTitle,
+                                          content: _SettingsStrings
+                                              .dialogClearCacheContent,
+                                          confirmText:
+                                              _SettingsStrings.buttonClear,
+                                          onConfirm: _clearStorageCache,
                                         ),
-                                  ),
                                 ),
                               ],
                             ),
